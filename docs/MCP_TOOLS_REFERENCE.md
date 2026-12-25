@@ -575,6 +575,20 @@ add_sketch_arc(
 ) -> dict
 ```
 
+#### add_sketch_arc_ellipse
+
+Add a rotated elliptical arc to a sketch. Supply positive semi-axis lengths
+with `major_radius > minor_radius`. The start and end angles are ellipse
+parameters in degrees measured from the rotated major axis. For a full ellipse,
+use `add_sketch_ellipse`.
+
+```python
+add_sketch_arc_ellipse(
+    sketch_name="Sketch", center_x=3, center_y=4, major_angle=90,
+    major_radius=20, minor_radius=10, start_angle=0, end_angle=90
+)
+```
+
 #### add_sketch_point
 
 Add a point to a sketch (useful for hole centers).
@@ -880,8 +894,10 @@ Tools for controlling the 3D view and capturing screenshots.
 
 #### get_screenshot
 
-Capture a screenshot of the 3D view. The model is fitted into the image, and
-the original camera is restored after capture, including when capture fails.
+Capture a document's 3D view and return it as an MCP image block, followed by
+a text block with the capture details (size, view angle, camera) as JSON. The
+original camera is restored after capture, including when capture fails. A
+failed capture is reported as a tool error.
 
 **Requires GUI mode.**
 
@@ -890,11 +906,19 @@ get_screenshot(
     view_angle: str = "Isometric",
     width: int = 800,
     height: int = 600,
-    doc_name: str | None = None
-) -> dict  # Returns base64-encoded PNG
+    doc_name: str | None = None,
+    fit: bool | None = None  # Fit all objects; defaults to True except for "Current"
+) -> list  # Image block, then JSON details
 ```
 
-**View angles:** `Isometric`, `Front`, `Back`, `Top`, `Bottom`, `Left`, `Right`, `FitAll`
+**View angles:** `Isometric`, `Front`, `Back`, `Top`, `Bottom`, `Left`, `Right`,
+`FitAll`, `Current` (keep the camera as it is)
+
+#### get_screenshot_image
+
+The same capture under the name upstream uses, without the `fit` argument.
+On this fork both tools return an image; upstream's `get_screenshot` returns
+base64 text instead.
 
 ### View Control
 
@@ -1149,6 +1173,7 @@ Some tools require FreeCAD to be running in GUI mode. When running in headless m
 **GUI-only tools:**
 
 - `get_screenshot`
+- `get_screenshot_image`
 - `set_object_visibility`
 - `set_display_mode`
 - `set_object_color`

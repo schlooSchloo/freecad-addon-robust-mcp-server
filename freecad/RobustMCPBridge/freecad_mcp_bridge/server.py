@@ -28,6 +28,7 @@ import inspect
 import io
 import ipaddress
 import json
+import linecache
 import math
 import os
 import queue
@@ -172,7 +173,7 @@ def _review_gui_thread_ready() -> bool:
 DEFAULT_SOCKET_PORT = 9876
 DEFAULT_XMLRPC_PORT = 9875
 QUEUE_POLL_INTERVAL_MS = 50
-STATUS_UPDATE_INTERVAL_MS = 5000  # Update status bar every 5 seconds
+STATUS_UPDATE_INTERVAL_MS = 5000  # Refresh the bridge widget every 5 seconds
 HEADLESS_POLL_INTERVAL_S = 0.1  # Headless mode poll interval in seconds
 DEFAULT_EXECUTION_TIMEOUT_MS = 30000
 REVIEW_LEASE_SECONDS = 300
@@ -310,6 +311,15 @@ def _exception_diagnostics(error: BaseException) -> tuple[str, str]:
     except BaseException:
         formatted = "Exception traceback could not be rendered"
     return message, formatted
+
+
+def _decode_socket_json(data: bytes) -> Any:
+    """Decode UTF-8 frames and authenticated bodies using strict JSON numbers."""
+
+    def reject_constant(token: str) -> None:
+        raise ValueError(f"Invalid JSON constant: {token}")
+
+    return json.loads(data.decode("utf-8"), parse_constant=reject_constant)
 
 
 def _loopback_host(host: str) -> str:
@@ -512,9 +522,9 @@ class FreecadMCPPlugin:
         )
         # Review routing stays disabled until a trusted GUI coordinator is installed.
         self._review_broker: Any | None = None
-        self._macro_review_roots: tuple[str, ...] = ()
         self._review_controller: Any | None = None
         self._review_close_relay: Any | None = None
+        self._document_reservations: Any | None = None
         self._socket_client_count = 0
         self._timer = None
         self._queue_thread: threading.Thread | None = None
@@ -860,6 +870,9 @@ class FreecadMCPPlugin:
 
     def _shutdown_review(self) -> None:
         """Deny pending reviews and dispose of their dialog on the Qt thread."""
+        if self._document_reservations is not None:
+            self._document_reservations.clear()
+            self._document_reservations = None
         if self._review_broker is not None:
             self._review_broker.close()
             self._review_broker = None
@@ -899,7 +912,7 @@ class FreecadMCPPlugin:
         It is safe to call multiple times.
 
         This method is called by the atexit handler.  For normal shutdown, use
-        ``stop()`` instead which also clears the status bar.
+        ``stop()`` instead which also resets the bridge widget.
         """
         self._running = False
         if self._review_broker is not None:
@@ -907,6 +920,12 @@ class FreecadMCPPlugin:
 
         # Get shiboken delete function for explicit Qt object destruction
         shiboken_delete = _get_shiboken_delete()
+
+        relay = self._review_close_relay
+        self._review_close_relay = None
+        if relay is not None and shiboken_delete is not None:
+            with contextlib.suppress(Exception):
+                shiboken_delete(relay)
 
         # Stop queue processor timer - use shiboken.delete() for immediate destruction
         if self._timer:
@@ -1011,7 +1030,7 @@ class FreecadMCPPlugin:
         """Start periodic status bar updates in GUI mode.
 
         Creates a ``QTimer`` that fires every ``STATUS_UPDATE_INTERVAL_MS``
-        to refresh the FreeCAD main-window status bar.  Only runs when
+        to refresh only the bridge warning widget.  Only runs when
         ``FreeCAD.GuiUp`` is True; returns immediately in headless mode.
 
         The timer created here is destroyed during shutdown by
@@ -1027,15 +1046,15 @@ class FreecadMCPPlugin:
 
         # Create timer for status updates
         timer = QtCore.QTimer()
-        timer.timeout.connect(self._update_status_bar)
+        timer.timeout.connect(self._update_status_widget)
         timer.start(STATUS_UPDATE_INTERVAL_MS)
         self._status_timer = timer
 
         # Show initial status
-        self._update_status_bar()
+        self._update_status_widget()
 
     def _stop_status_updates(self) -> None:
-        """Stop status bar updates and clear the status.
+        """Stop updates and remove or reset only the bridge indicator.
 
         Properly disconnects signals and schedules timer for deletion to
         prevent crashes during Python finalization.
@@ -1047,10 +1066,8 @@ class FreecadMCPPlugin:
                 self._status_timer.deleteLater()
             self._status_timer = None
 
-        # Clear status bar message
         if _freecad_gui_up():
             self._remove_standalone_warning()
-            self._set_status_bar("")
             try:
                 status_module: Any = None
                 if __package__ and "." in __package__:
@@ -1066,44 +1083,11 @@ class FreecadMCPPlugin:
             except Exception:
                 pass
 
-    def _update_status_bar(self) -> None:
-        """Update the FreeCAD status bar with MCP bridge status."""
+    def _update_status_widget(self) -> None:
+        """Display listener-specific state on the main-thread status widget."""
         if not _freecad_gui_up():
             return
 
-        self._update_status_widget()
-
-        # Build status message
-        listener_status = self.get_status()
-        errors = listener_status["listener_errors"]
-        ports = (
-            f"XML-RPC:{self._xmlrpc_port}"
-            if listener_status["listeners"]["xmlrpc"] == "running"
-            else ""
-        )
-        if ports:
-            ports = f" ({ports})"
-
-        if self._request_count > 0:
-            # Show activity info
-            if self._last_request_time:
-                elapsed = time.time() - self._last_request_time
-                if elapsed < 60:
-                    time_ago = f"{int(elapsed)}s ago"
-                else:
-                    time_ago = f"{int(elapsed / 60)}m ago"
-                status = f"🔌 MCP Bridge: client code has your permissions{ports} | {self._request_count} requests | last: {time_ago}"
-            else:
-                status = f"🔌 MCP Bridge: client code has your permissions{ports} | {self._request_count} requests"
-        else:
-            status = f"🔌 MCP Bridge: client code has your permissions{ports} | waiting for connections..."
-
-        if errors:
-            status += " | Listener error: " + " ".join(errors.values())
-        self._set_status_bar(status)
-
-    def _update_status_widget(self) -> None:
-        """Display listener-specific state on the main-thread status widget."""
         # The bridge itself accepts Python from any paired client. Show this
         # warning regardless of the optional general status-bar preference.
         try:
@@ -1161,8 +1145,23 @@ class FreecadMCPPlugin:
             if bypasses
             else "MCP: Client Python has full user permissions"
         )
+        status = self.get_status()
+        listeners = status["listeners"]
+        errors = status["listener_errors"]
+        if errors:
+            message += " (listener error)"
+        tooltip = "\n".join(
+            [
+                "Authorized clients can run Python with your full permissions, "
+                "including access to your files and network.",
+                f"Socket ({self._port}): {listeners['socket']}",
+                f"XML-RPC ({self._xmlrpc_port}): {listeners['xmlrpc']}",
+                *errors.values(),
+            ]
+        )
         if self._standalone_warning is not None:
             self._standalone_warning.setText(message)
+            self._standalone_warning.setToolTip(tooltip)
             return
         main_window = FreeCADGui.getMainWindow()
         status_bar = main_window.statusBar() if main_window else None
@@ -1171,10 +1170,7 @@ class FreecadMCPPlugin:
         _, QtWidgets = load_qt_core_widgets()
         label = QtWidgets.QLabel(message)
         label.setObjectName("mcp_bridge_standalone_warning")
-        label.setToolTip(
-            "Authorized clients can run Python with your full permissions, "
-            "including access to your files and network."
-        )
+        label.setToolTip(tooltip)
         label.setStyleSheet(
             "QLabel { background-color: #9a5700; color: white; "
             "padding: 2px 6px; border-radius: 3px; font-size: 11px; }"
@@ -1190,29 +1186,6 @@ class FreecadMCPPlugin:
             with contextlib.suppress(RuntimeError):
                 label.setParent(None)
                 label.deleteLater()
-
-    def _set_status_bar(self, message: str) -> None:
-        """Set the FreeCAD main window status bar message.
-
-        Args:
-            message: Message to display in status bar.
-        """
-        if not _freecad_gui_up():
-            return
-
-        try:
-            main_window = FreeCADGui.getMainWindow()
-            if main_window:
-                status_bar = main_window.statusBar()
-                if status_bar:
-                    if message:
-                        # Show message persistently (0 = no timeout)
-                        status_bar.showMessage(message, 0)
-                    else:
-                        status_bar.clearMessage()
-        except Exception:
-            # Silently ignore status bar errors
-            pass
 
     def _record_request(self) -> None:
         """Record that a request was processed (for status tracking)."""
@@ -1293,6 +1266,64 @@ class FreecadMCPPlugin:
                 "Running in headless mode (queue processor thread started)\n"
             )
 
+    def _capture_review_document(
+        self,
+        name: str | None,
+        require_saved_path: bool = False,
+        capture: str | None = None,
+    ) -> dict[str, str] | None:
+        """Select and reserve a document on the FreeCAD GUI thread."""
+        reservations = self._document_reservations
+        if not _review_gui_thread_ready() or reservations is None:
+            raise RuntimeError("Document review is unavailable")
+        if name is not None and (type(name) is not str or not name):
+            raise ValueError("Invalid document name")
+        document = FreeCAD.ActiveDocument if name is None else FreeCAD.getDocument(name)
+        if document is None:
+            return None
+        if require_saved_path and not document.FileName:
+            return {"name": document.Name, "path": "", "token": ""}  # nosec B105
+        return {
+            "name": document.Name,
+            "path": document.FileName or "",
+            "token": reservations.reserve(document.Name, document, capture),
+        }
+
+    def _release_review_document(self, token: str) -> None:
+        """Discard a capture that the client did not hand off to review."""
+        reservations = self._document_reservations
+        if reservations is not None and type(token) is str:
+            reservations.discard_capture(token)
+
+    def _release_session_reservations(self, owners: set[str]) -> None:
+        """Discard unclaimed captures when their socket session closes."""
+        reservations = self._document_reservations
+        if reservations is not None:
+            for owner in owners:
+                reservations.forget_owner(owner)
+
+    @staticmethod
+    def _capture_macro_review_roots() -> list[str]:
+        """Read FreeCAD's current macro directories on the GUI thread."""
+        if not _review_gui_thread_ready():
+            raise RuntimeError("Macro review is unavailable")
+        return [
+            FreeCAD.getUserMacroDir(True),
+            str(Path(FreeCAD.getResourceDir()) / "Macro"),
+        ]
+
+    async def _current_macro_review_roots(self) -> tuple[str, ...]:
+        """Capture one immutable set of roots for the current review."""
+        result = await asyncio.to_thread(
+            self._execute_via_queue, "_result_ = _robust_mcp_macro_review_roots()"
+        )
+        roots = result.get("result")
+        if not result.get("success") or not isinstance(roots, list) or len(roots) != 2:
+            raise ValueError("Macro directories unavailable")
+        if any(type(root) is not str or not root for root in roots):
+            raise ValueError("Invalid macro directories")
+        return tuple(roots)
+
     def _run_queue_processor_loop(self) -> None:
         """Run queue processor in a loop for headless mode."""
         while self._running:
@@ -1311,16 +1342,18 @@ class FreecadMCPPlugin:
             raise RuntimeError("Experimental review is already enabled")
         if self._review_controller is not None:
             if not self._review_controller._closed:
-                raise RuntimeError("Previous review shutdown is still pending")
+                self._review_controller.close()
             self._review_controller = None
             self._review_close_relay = None
         if __package__:
             from .approval import LeasedReviewBroker, ReviewCoordinator
+            from .document_reservations import DocumentReservations
             from .macro_approvals import freecad_approval_store
             from .review_dialog import ReviewDialogController, create_close_relay
             from .review_policy import ReviewPolicy
         else:
             from approval import LeasedReviewBroker, ReviewCoordinator  # type: ignore[import-not-found,no-redef]
+            from document_reservations import DocumentReservations  # type: ignore[import-not-found,no-redef]
             from macro_approvals import freecad_approval_store  # type: ignore[import-not-found,no-redef]
             from review_dialog import (  # type: ignore[import-not-found,no-redef]
                 ReviewDialogController,
@@ -1345,21 +1378,32 @@ class FreecadMCPPlugin:
         parent = None
         with contextlib.suppress(Exception):
             parent = FreeCADGui.getMainWindow()
-        self._macro_review_roots = ()
         approval_store = None
-        try:
-            self._macro_review_roots = (
-                FreeCAD.getUserMacroDir(True),
-                str(Path(FreeCAD.getResourceDir()) / "Macro"),
-            )
+        with contextlib.suppress(Exception):
             approval_store = freecad_approval_store()
-        except Exception:
-            # Macro review is unavailable if the trusted GUI cannot configure it.
-            pass
-        controller = ReviewDialogController(coordinator, parent, policy, approval_store)
+
+        self._document_reservations = DocumentReservations(MAX_PENDING_REQUESTS)
+
+        def capture_document_guard(name: str, token: str) -> Any:
+            reservations = self._document_reservations
+            if reservations is None:
+                raise ValueError("Document review is unavailable")
+            return reservations.take(token, name, FreeCAD.getDocument)
+
+        controller = ReviewDialogController(
+            coordinator, parent, policy, approval_store, capture_document_guard
+        )
         self._review_close_relay = create_close_relay(controller)
         self._review_controller = controller
-        self._review_broker = LeasedReviewBroker(coordinator, MAX_PENDING_REQUESTS)
+        reservations = self._document_reservations
+
+        def release_review_document(payload: Any) -> None:
+            if payload.document_token is not None:
+                reservations.discard(payload.document_token)
+
+        self._review_broker = LeasedReviewBroker(
+            coordinator, MAX_PENDING_REQUESTS, release_review_document
+        )
 
     def _process_queue(self) -> None:
         """Process pending execution requests on the main thread.
@@ -1422,14 +1466,15 @@ class FreecadMCPPlugin:
                     }
                 else:
                     code = payload.content.decode("utf-8", errors="strict")
-                    if (
-                        payload.file_target_kind == "macro"
-                        and payload.file_snapshot.action == "read"
-                    ):
+                    if payload.file_target_kind == "macro":
                         result = self._execute_code_sync(
                             code,
                             initial_globals={
-                                "_robust_mcp_reviewed_file_path": payload.file_snapshot.resolved_path
+                                "_robust_mcp_reviewed_file_path": (
+                                    payload.file_snapshot.absolute_path
+                                    if payload.file_snapshot.action == "delete"
+                                    else payload.file_snapshot.resolved_path
+                                )
                             },
                         )
                     else:
@@ -1451,7 +1496,10 @@ class FreecadMCPPlugin:
                     from review_dialog import review_text  # type: ignore[import-not-found,no-redef]
                 reviewed_code = review_text(payload.content, allow_crlf=True)
                 result = self._execute_code_sync(
-                    reviewed_code, filename=payload.macro_path, initial_globals=args
+                    reviewed_code,
+                    filename=payload.macro_path,
+                    initial_globals=args,
+                    captured_source=True,
                 )
             else:
                 raise ValueError("Unsupported reviewed action")
@@ -1553,6 +1601,7 @@ class FreecadMCPPlugin:
         *,
         filename: str = "<mcp>",
         initial_globals: dict[str, Any] | None = None,
+        captured_source: bool = False,
     ) -> dict[str, Any]:
         """Execute Python code synchronously (call on main thread only).
 
@@ -1560,6 +1609,7 @@ class FreecadMCPPlugin:
             code: Python code to execute.
             filename: Source name for the compiled code.
             initial_globals: Named values supplied to the execution environment.
+            captured_source: Use the captured text for traceback source lines.
 
         Returns:
             Execution result dictionary.
@@ -1572,6 +1622,9 @@ class FreecadMCPPlugin:
             "__builtins__": __builtins__,
             "_robust_mcp_cam_dispatch": self._cam_dispatch,
             "_p3d_dispatch": self._p3d_dispatch,
+            "_robust_mcp_capture_document": self._capture_review_document,
+            "_robust_mcp_release_document": self._release_review_document,
+            "_robust_mcp_macro_review_roots": self._capture_macro_review_roots,
         }
 
         if initial_globals is not None:
@@ -1585,9 +1638,20 @@ class FreecadMCPPlugin:
             exec_globals["FreeCADGui"] = FreeCADGui
             exec_globals["Gui"] = FreeCADGui
 
+        compile_filename = filename
+        if captured_source:
+            if not isinstance(code, str):
+                raise TypeError("Captured macro source must be text")
+            compile_filename = f"<reviewed macro {uuid.uuid4().hex}>"
+            linecache.cache[compile_filename] = (
+                len(code),
+                None,
+                code.splitlines(keepends=True),
+                compile_filename,
+            )
         try:
             with redirect_stdout(stdout_capture), redirect_stderr(stderr_capture):
-                compiled = compile(code, filename, "exec")
+                compiled = compile(code, compile_filename, "exec")
                 exec(compiled, exec_globals)  # noqa: S102
 
             elapsed = (time.perf_counter() - start) * 1000
@@ -1627,6 +1691,9 @@ class FreecadMCPPlugin:
                 "error_message": message,
                 "error_traceback": formatted_traceback,
             }
+        finally:
+            if captured_source:
+                linecache.cache.pop(compile_filename, None)
 
     # =========================================================================
     # Socket Server (JSON-RPC 2.0)
@@ -1726,26 +1793,20 @@ class FreecadMCPPlugin:
                 data = await asyncio.wait_for(
                     reader.readline(), timeout=REQUEST_READ_TIMEOUT_SECONDS
                 )
-                if not data:
-                    break
-                if len(data) > MAX_BRIDGE_REQUEST_BYTES:
+                if not data or len(data) > MAX_BRIDGE_REQUEST_BYTES:
                     break
 
                 try:
-                    envelope = json.loads(data.decode("utf-8"))
-                    response = await self._process_socket_envelope(
-                        envelope, session_id, review_owners
-                    )
-                except (json.JSONDecodeError, UnicodeDecodeError) as e:
-                    response = {
-                        "jsonrpc": "2.0",
-                        "id": None,
-                        "error": {
-                            "code": -32700,
-                            "message": "Parse error",
-                            "data": str(e),
-                        },
-                    }
+                    envelope = _decode_socket_json(data)
+                except (ValueError, RecursionError):
+                    # No valid UTF-8 JSON framing. Do not reply to another protocol
+                    # or consume any further requests from this connection.
+                    break
+                response = await self._process_socket_envelope(
+                    envelope, session_id, review_owners
+                )
+                if response is None:
+                    break
 
                 response_data = json.dumps(response).encode("utf-8") + b"\n"
                 writer.write(response_data)
@@ -1758,6 +1819,7 @@ class FreecadMCPPlugin:
                 FreeCAD.Console.PrintError(f"MCP socket error: {e}\n")
         finally:
             broker = self._review_broker
+            self._release_session_reservations(review_owners)
             if broker is not None:
                 try:
                     for owner in review_owners:
@@ -1776,8 +1838,10 @@ class FreecadMCPPlugin:
         envelope: Any,
         session_id: str | None = None,
         review_owners: set[str] | None = None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | None:
         """Authenticate a bounded socket envelope before parsing its request.
+
+        Return None to disconnect on malformed authenticated JSON.
 
         The unauthenticated challenge operation only issues a bounded one-use
         nonce. Every JSON-RPC request must provide a proof over its exact bytes.
@@ -1808,13 +1872,9 @@ class FreecadMCPPlugin:
         ):
             return {"error": "Bridge authentication required"}
         try:
-            request = json.loads(raw_body.decode("utf-8"))
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            return {
-                "jsonrpc": "2.0",
-                "id": None,
-                "error": {"code": -32700, "message": "Parse error"},
-            }
+            request = _decode_socket_json(raw_body)
+        except (ValueError, RecursionError):
+            return None
         client_id = envelope["client"]
         owner = None
         if type(client_id) is str and session_id is not None:
@@ -1833,6 +1893,7 @@ class FreecadMCPPlugin:
                     "review_commit",
                     "review_cancel",
                     "review_result",
+                    "capture_review_document",
                 )
             ):
                 if (
@@ -1843,7 +1904,7 @@ class FreecadMCPPlugin:
                 review_owners.add(owner)
         return await self._process_jsonrpc_request(request, owner)
 
-    async def _process_jsonrpc_request(  # noqa: PLR0911
+    async def _process_jsonrpc_request(  # noqa: PLR0911, PLR0912
         self,
         request: Any,
         authenticated_client: str | None = None,
@@ -1884,6 +1945,50 @@ class FreecadMCPPlugin:
             return await self._review_begin_file(
                 request_id, params, authenticated_client
             )
+
+        if method == "capture_review_document":
+            name = params.get("name")
+            require_saved_path = params.get("require_saved_path", False)
+            timeout_ms = params.get("timeout_ms", DEFAULT_EXECUTION_TIMEOUT_MS)
+            if (
+                authenticated_client is None
+                or (name is not None and (type(name) is not str or not name))
+                or type(require_saved_path) is not bool
+            ):
+                return {
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "error": {"code": -32602, "message": "Invalid capture request"},
+                }
+            reservations = self._document_reservations
+            if reservations is None:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "error": {"code": -32000, "message": "Document review unavailable"},
+                }
+            try:
+                capture = reservations.begin_capture(authenticated_client)
+            except RuntimeError:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "error": {"code": -32000, "message": "Document review unavailable"},
+                }
+            code = (
+                "_result_ = _robust_mcp_capture_document("
+                f"{name!r}, {require_saved_path!r}, {capture!r})"
+            )
+            keep = False
+            try:
+                result = await asyncio.to_thread(
+                    self._execute_via_queue, code, timeout_ms
+                )
+                keep = bool(result.get("success"))
+            finally:
+                # The GUI worker can finish after its request timed out or was cancelled.
+                reservations.finish_capture(capture, keep=keep)
+            return {"jsonrpc": "2.0", "id": request_id, "result": result}
 
         if method == "review_begin_macro":
             return await self._review_begin_macro(
@@ -1950,7 +2055,7 @@ class FreecadMCPPlugin:
             },
         }
 
-    async def _review_begin_file(
+    async def _review_begin_file(  # noqa: PLR0912
         self,
         request_id: str | int | None,
         params: dict[str, Any],
@@ -1958,11 +2063,34 @@ class FreecadMCPPlugin:
     ) -> dict[str, Any]:
         """Snapshot a file target before presenting the generated operation."""
         broker = self._review_broker
+        reservations = self._document_reservations
+        document_token = params.get("document_token")
+        transferred = False
+        admitted = False
         try:
             if broker is None or type(owner) is not str:
                 raise ValueError("File review unavailable")
-            if set(params) != {"code", "path", "action", "kind"}:
+            required = {"code", "path", "action", "kind"}
+            if set(params) not in (
+                required,
+                required | {"document_name", "document_token"},
+            ):
                 raise ValueError("Invalid file review parameters")
+            document_name = params.get("document_name")
+            if (document_name is None) != (document_token is None):
+                raise ValueError("Document reservation is required")
+            if document_token is not None and (
+                type(document_token) is not str
+                or not document_token
+                or len(document_token) > 128
+            ):
+                raise ValueError("Invalid document reservation")
+            if document_name is not None and (
+                type(document_name) is not str
+                or not document_name
+                or len(document_name) > 255
+            ):
+                raise ValueError("Invalid reviewed document")
             code, path, action, kind = (
                 params[k] for k in ("code", "path", "action", "kind")
             )
@@ -1982,13 +2110,18 @@ class FreecadMCPPlugin:
                 from file_review import snapshot_file  # type: ignore[import-not-found,no-redef]
                 from review_dialog import review_text  # type: ignore[import-not-found,no-redef]
             content = code.encode("utf-8")
+            if document_name is not None:
+                review_text(document_name.encode("utf-8"))
             review_text(content)
             review_text(path.encode("utf-8"))
+            macro_roots = (
+                await self._current_macro_review_roots() if kind == "macro" else ()
+            )
 
             def resolve_target() -> Any:
                 if kind == "path":
                     return snapshot_file(path, action)
-                if kind != "macro" or not self._macro_review_roots:
+                if kind != "macro" or not macro_roots:
                     raise ValueError("Invalid file target kind")
                 if (
                     not path
@@ -1996,16 +2129,20 @@ class FreecadMCPPlugin:
                     or any(c in path for c in "/\\:\0\r\n")
                 ):
                     raise ValueError("Invalid macro name")
-                roots = (
-                    self._macro_review_roots
-                    if action == "read"
-                    else self._macro_review_roots[:1]
-                )
+                roots = macro_roots if action == "read" else macro_roots[:1]
                 preceding_paths: list[str] = []
                 for root in roots:
                     candidate = str(Path(root) / (path + ".FCMacro"))
                     try:
                         snapshot = snapshot_file(candidate, action)
+                        if (
+                            action in {"write", "delete"}
+                            and Path(snapshot.resolved_path).parent
+                            != Path(root).resolve()
+                        ):
+                            raise ValueError(
+                                "Macro target is outside the user directory"
+                            )
                         if preceding_paths:
                             from dataclasses import replace
 
@@ -2024,13 +2161,24 @@ class FreecadMCPPlugin:
             if broker is None or self._review_broker is not broker:
                 raise ValueError("File review stopped")
             payload = ApprovalPayload(
-                "file_operation", content, file_snapshot=snapshot, file_target_kind=kind
+                "file_operation",
+                content,
+                file_snapshot=snapshot,
+                file_target_kind=kind,
+                document_name=document_name,
+                document_token=document_token,
             )
+            if document_token is not None:
+                if reservations is None:
+                    raise ValueError("Document review unavailable")
+                reservations.admit(document_token, document_name)
+                transferred = True
             result = {
                 "review_id": cast("Any", broker).begin(
                     owner, payload, REVIEW_LEASE_SECONDS
                 )
             }
+            admitted = True
             return {"jsonrpc": "2.0", "id": request_id, "result": result}
         except (ValueError, TypeError, UnicodeError, OSError, RuntimeError):
             return {
@@ -2041,6 +2189,16 @@ class FreecadMCPPlugin:
                     "message": "File review unavailable or invalid",
                 },
             }
+        finally:
+            if (
+                not admitted
+                and reservations is not None
+                and type(document_token) is str
+            ):
+                if transferred:
+                    reservations.discard(document_token)
+                else:
+                    reservations.discard_capture(document_token)
 
     async def _review_begin_macro(
         self,
@@ -2051,23 +2209,29 @@ class FreecadMCPPlugin:
         """Capture local macro bytes off the event loop before creating a review."""
         broker = self._review_broker
         try:
-            if broker is None or type(owner) is not str or not self._macro_review_roots:
+            if broker is None or type(owner) is not str:
                 raise ValueError("Macro review unavailable")
             if (
                 set(params) != {"macro_name", "args"}
                 or type(params["args"]) is not dict
             ):
                 raise ValueError("Invalid macro arguments")
-            args = params["args"]
+            import unicodedata
+
+            args = {}
             reserved = {"FreeCAD", "FreeCADGui", "App", "Gui", "_result_"}
-            if any(
-                type(key) is not str
-                or not key.isidentifier()
-                or key.startswith("_")
-                or key in reserved
-                for key in args
-            ):
-                raise ValueError("Invalid macro argument name")
+            for key, value in params["args"].items():
+                if type(key) is not str or not key.isidentifier():
+                    raise ValueError("Invalid macro argument name")
+                canonical = unicodedata.normalize("NFKC", key)
+                if (
+                    not canonical.isidentifier()
+                    or canonical.startswith("_")
+                    or canonical in reserved
+                    or canonical in args
+                ):
+                    raise ValueError("Invalid or ambiguous macro argument name")
+                args[canonical] = value
             args_json = json.dumps(
                 args, ensure_ascii=True, allow_nan=False, sort_keys=True
             )
@@ -2081,8 +2245,9 @@ class FreecadMCPPlugin:
                 from approval import ApprovalPayload  # type: ignore[import-not-found,no-redef]
                 from macro_snapshot import resolve_macro  # type: ignore[import-not-found,no-redef]
                 from review_dialog import review_text  # type: ignore[import-not-found,no-redef]
+            macro_roots = await self._current_macro_review_roots()
             snapshot = await asyncio.to_thread(
-                resolve_macro, params["macro_name"], self._macro_review_roots
+                resolve_macro, params["macro_name"], macro_roots
             )
             review_text(snapshot.content, allow_crlf=True)
             review_text(snapshot.path.encode("utf-8"))

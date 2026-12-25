@@ -54,6 +54,12 @@ def review_text(content: bytes, *, allow_crlf: bool = False) -> str:
     return text
 
 
+def _review_field(value: str) -> str:
+    """Display a value unambiguously on one line without changing its bytes."""
+    review_text(value.encode("utf-8"))
+    return value.replace("\\", "\\\\").replace("\n", "\\n").replace("\t", "\\t")
+
+
 def create_review_dialog(  # noqa: PLR0912
     request: ApprovalRequest,
     parent: Any = None,
@@ -98,6 +104,8 @@ def create_review_dialog(  # noqa: PLR0912
                 raise ValueError("Missing file review snapshot")
             review_text(file_snapshot.requested_path.encode("utf-8"))
             review_text(file_snapshot.resolved_path.encode("utf-8"))
+            if payload.document_name is not None:
+                review_text(payload.document_name.encode("utf-8"))
         qtcore, qtwidgets = load_qt_core_widgets()
         app = qtwidgets.QApplication.instance()
         if app is None or qtcore.QThread.currentThread() != app.thread():
@@ -130,7 +138,7 @@ def create_review_dialog(  # noqa: PLR0912
             details = qtwidgets.QPlainTextEdit(dialog)
             details.setReadOnly(True)
             details_text = (
-                f"Macro path: {payload.macro_path}\nSHA-256: {payload.macro_sha256}\n"
+                f"Macro path: {_review_field(macro_approval.path)}\nSHA-256: {payload.macro_sha256}\n"
                 f"Arguments: {payload.macro_args_json}"
             )
             if b"\r\n" in payload.content:
@@ -147,8 +155,13 @@ def create_review_dialog(  # noqa: PLR0912
             details.setReadOnly(True)
             detail_text = (
                 f"Operation: {file_snapshot.action}\n"
-                f"Requested path: {file_snapshot.requested_path}\n"
-                f"Resolved path: {file_snapshot.resolved_path}\n"
+                + (
+                    f"Document: {_review_field(payload.document_name)}\n"
+                    if payload.document_name
+                    else ""
+                )
+                + f"Requested path: {_review_field(file_snapshot.requested_path)}\n"
+                f"Resolved path: {_review_field(file_snapshot.resolved_path)}\n"
                 f"Target exists: {'yes' if file_snapshot.exists else 'no'}\n"
                 f"Final component is a symlink: {'yes' if file_snapshot.is_symlink else 'no'}"
             )
@@ -281,12 +294,14 @@ class ReviewDialogController:
         parent: Any = None,
         policy: Any = None,
         approval_store: Any = None,
+        document_guard: Any = None,
     ) -> None:
         """Initialize the controller for an existing review coordinator."""
         self._coordinator = coordinator
         self._parent = parent
         self._policy = policy
         self._approval_store = approval_store
+        self._document_guard = document_guard
         self._request: ApprovalRequest | None = None
         self._dialog: Any = None
         self._closed = False
@@ -303,12 +318,37 @@ class ReviewDialogController:
         if request is None:
             return
         try:
+            if request.payload.document_name is not None and (
+                self._document_guard is None
+                or not request.bind_document(
+                    self._document_guard(
+                        request.payload.document_name, request.payload.document_token
+                    )
+                )
+            ):
+                self._coordinator.cancel(request)
+                return
             if self._policy is not None:
                 required, deadline = self._policy.decision(request.payload.action)
                 if not required:
-                    if deadline is None:
-                        request.decide(approved=True)
-                    elif not request.approve_until(deadline, self._policy.now):
+                    action = request.payload.action
+
+                    def policy_still_allows() -> bool:
+                        required_now, deadline_now = self._policy.decision(action)
+                        return (
+                            not required_now
+                            and deadline_now == deadline
+                            and (deadline is None or self._policy.now() < deadline)
+                        )
+
+                    approved = (
+                        request.approve_if_still_valid(policy_still_allows)
+                        if deadline is None
+                        else request.approve_until(
+                            deadline, self._policy.now, validator=policy_still_allows
+                        )
+                    )
+                    if not approved:
                         self._coordinator.cancel(request)
                     return
             if (

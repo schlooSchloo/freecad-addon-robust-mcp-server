@@ -47,6 +47,9 @@ credential as described in [configuration](../getting-started/configuration.md#p
 If a credential is compromised, stop both components and replace it using the
 instructions there. Pairing fails closed when valid credentials are unavailable.
 
+In workbench 0.8.1 and later, malformed UTF-8 or JSON closes the affected
+socket connection. The listener remains available to other clients.
+
 Starting with version 0.8.0, the XML-RPC listener also rejects requests
 with a browser `Origin` header or a non-loopback `Host` header. This reduces
 exposure to browser requests and DNS rebinding; it does not replace pairing.
@@ -61,6 +64,9 @@ control list for the owner, administrators, and the system account, including
 with older bundled Python versions. Other programs running as the same user,
 administrators, and backups can still access or retain these files, and an
 unexpected process termination may leave a temporary directory behind.
+The home directory and its parent path must also be protected from changes by
+other users: permissions on the scratch directory alone do not prevent someone
+who can modify its parent from replacing the path.
 On Windows, these operations fail if the home filesystem does not support
 persistent access control lists; they do not fall back to a shared location.
 
@@ -87,6 +93,13 @@ default. The dialog identifies the requested and resolved path, the operation,
 and whether a file already exists. It also shows the generated code. FreeCAD
 checks the target again before dispatch, but this is not an atomic filesystem
 operation: another local process can still change it before it is opened.
+Reviewed operations such as document saves and STEP imports bind the request
+to the selected document instance when targeting an existing document.
+FreeCAD rejects the request if that document was closed or replaced before
+execution. Edits to the same document can still affect the result.
+For document saves, the server uses the canonical `.FCStd` suffix before
+review; it appends the suffix when the provided path does not already end
+with that exact spelling. This applies even when file review is bypassed.
 Other modeling tools and direct access to the paired bridge can have file or
 network side effects without this dialog; this feature is not a sandbox.
 
@@ -96,6 +109,13 @@ indicator reports those local overrides. For automation and other connection
 modes, setting `FREECAD_ALLOW_UNREVIEWED_FILE_OPERATIONS=true` on the MCP
 server explicitly bypasses this review. This server-side override applies to
 all supported file operations and is not visible in the FreeCAD status widget.
+On FreeCAD 1.0, CAM tool shapes are resolved to their actual files before review,
+including named shapes from the working directory or installed CAM shape directory.
+Use an explicit path for a custom shape elsewhere. A compatible workbench
+is required for this review. Tool overrides in reviewed requests are limited to
+scalar properties defined by the shape; nested, file-backed, and unsupported
+property types are rejected. The explicit server override bypasses that restriction
+as well as file review.
 CAM output using job-defined paths or split files cannot yet be reviewed as
 individual targets; use an explicit output path with `split_files=false`, or
 explicitly choose the server-side override.

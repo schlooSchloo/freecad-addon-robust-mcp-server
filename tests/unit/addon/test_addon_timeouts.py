@@ -314,6 +314,51 @@ def test_socket_shutdown_releases_active_client_slots(server_mod: Any) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("frame", [b"not JSON", b"\xff", b"", b"{", b"NaN", None])
+async def test_malformed_socket_frame_disconnects_only_sender(
+    server_mod: Any, frame: bytes | None
+) -> None:
+    """Reject invalid framing and signed invalid bodies, even with queued data."""
+    auth = importlib.import_module("freecad_mcp_bridge.authentication")
+    key = b"a" * 32
+    verifier = auth.BridgeAuthenticator(auth.create_hmac_verifier(lambda _: key))
+    plugin = server_mod.FreecadMCPPlugin(authenticator=verifier)
+    plugin._running = True
+    if frame is None:
+        body = b"invalid body"
+        nonce = verifier.issue_challenge()
+        message = auth.request_proof_message("alice", nonce, "socket", body)
+        frame = json.dumps(
+            {
+                "client": "alice",
+                "body": base64.b64encode(body).decode(),
+                "challenge": nonce,
+                "proof": base64.b64encode(hmac.digest(key, message, "sha256")).decode(),
+            }
+        ).encode()
+    challenge = b'{"type":"challenge"}\n'
+    async with await asyncio.start_server(
+        plugin._handle_socket_client, "127.0.0.1", 0
+    ) as listener:
+        port = listener.sockets[0].getsockname()[1]
+        for packet, expected in [(frame + b"\n" + challenge, 0), (challenge * 2, 2)]:
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            try:
+                writer.write(packet)
+                await writer.drain()
+                for _ in range(expected):
+                    assert "challenge" in json.loads(
+                        await asyncio.wait_for(reader.readline(), 2)
+                    )
+                if not expected:
+                    assert await asyncio.wait_for(reader.read(1), 2) == b""
+                    assert plugin._socket_client_count == 0
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+
+@pytest.mark.asyncio
 async def test_idle_socket_timeout_is_not_logged_as_error(
     server_mod: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -368,11 +413,9 @@ def test_gui_status_warns_that_bridge_accepts_python(
     )
     plugin = server_mod.FreecadMCPPlugin()
     plugin._listener_states = {"xmlrpc": "running", "socket": "running"}
-    plugin._set_status_bar = MagicMock()
-    plugin._update_status_bar()
-    assert (
-        "client code has your permissions" in plugin._set_status_bar.call_args.args[0]
-    )
+    gui = MagicMock()
+    monkeypatch.setattr(server_mod, "FreeCADGui", gui, raising=False)
+    plugin._update_status_widget()
     status_module.update_status_running.assert_called_once_with(
         9875,
         9876,
@@ -388,7 +431,7 @@ def test_gui_status_warns_that_bridge_accepts_python(
     plugin._review_controller = SimpleNamespace(
         _policy=SimpleNamespace(requires_review=lambda _action: False)
     )
-    plugin._update_status_bar()
+    plugin._update_status_widget()
     assert (
         status_module.update_status_running.call_args.kwargs["review_bypassed"] is True
     )
@@ -397,7 +440,7 @@ def test_gui_status_warns_that_bridge_accepts_python(
         is True
     )
     plugin._listener_states["xmlrpc"] = "disabled"
-    plugin._update_status_bar()
+    plugin._update_status_widget()
     status_module.update_status_running.assert_called_with(
         9875,
         9876,
@@ -409,6 +452,9 @@ def test_gui_status_warns_that_bridge_accepts_python(
         macro_review_bypassed=True,
         file_review_bypassed=True,
     )
+
+    plugin._stop_status_updates()
+    gui.getMainWindow.assert_not_called()
 
 
 def test_standalone_warning_is_permanent_and_removed_on_stop(
@@ -436,11 +482,25 @@ def test_standalone_warning_is_permanent_and_removed_on_stop(
     status_bar.addPermanentWidget.assert_called_once_with(label)
     assert "full user permissions" in qt.QLabel.call_args.args[0]
     assert "files and network" in label.setToolTip.call_args.args[0]
+    plugin._listener_update("xmlrpc", "failed", "Port already in use")
+    plugin._update_status_widget()
+    assert "listener error" in label.setText.call_args.args[0]
+    tooltip = label.setToolTip.call_args.args[0]
+    assert "Socket (9876): running" in tooltip
+    assert "XML-RPC (9875): failed" in tooltip
+    assert "Port already in use" in tooltip
+    plugin._listener_update("xmlrpc", "running")
+    plugin._update_status_widget()
+    assert "listener error" not in label.setText.call_args.args[0]
+    assert "Port already in use" not in label.setToolTip.call_args.args[0]
+    status_bar.addPermanentWidget.assert_called_once_with(label)
 
     plugin._stop_status_updates()
     label.setParent.assert_called_once_with(None)
     label.deleteLater.assert_called_once_with()
     assert plugin._standalone_warning is None
+    status_bar.showMessage.assert_not_called()
+    status_bar.clearMessage.assert_not_called()
 
 
 @pytest.mark.parametrize("freecad_available", [False, True])
@@ -611,15 +671,17 @@ def test_xmlrpc_screenshot_uses_and_cleans_user_directory(
         "FreeCADGui": SimpleNamespace(ActiveDocument=SimpleNamespace(ActiveView=view)),
     }
     plugin = server_mod.FreecadMCPPlugin()
+    monkeypatch.setattr(server_mod, "FREECAD_AVAILABLE", False)
 
     def execute(code: str, _timeout: int) -> dict[str, Any]:
-        exec(code, environment)  # noqa: S102
-        return {"success": True, "result": environment["_result_"]}
+        return plugin._execute_code_sync(code, initial_globals=environment)
 
     plugin._execute_via_queue = execute
     if fail:
-        with pytest.raises(RuntimeError, match="capture failed"):
-            plugin._xmlrpc_get_view()
+        assert plugin._xmlrpc_get_view() == {
+            "success": False,
+            "error": "capture failed",
+        }
     else:
         assert base64.b64decode(plugin._xmlrpc_get_view()["data"]) == b"png"
     assert created and not created[0].exists()
@@ -738,8 +800,9 @@ def test_execution_bounds_stdout_and_stderr_without_losing_result(
 def test_bounded_capture_rejects_seeking(server_mod: Any) -> None:
     """Code cannot grow the capture by seeking beyond its bounded output."""
     capture = server_mod._BoundedCapture(limit=32)
+    # Stay within a C int so all interpreters test seek support, not overflow.
     with pytest.raises(OSError):
-        capture.seek(10**12)
+        capture.seek(10**6)
     assert capture.write("a" * 1000) == 1000
     assert len(capture.getvalue().encode("utf-8")) <= 32
 
@@ -1728,6 +1791,320 @@ async def test_file_review_binds_target_and_code_before_execution(
 
 
 @pytest.mark.asyncio
+async def test_missing_file_review_releases_document_reservation(
+    server_mod: Any, tmp_path: Path
+) -> None:
+    """Repeated setup failures do not block a subsequent valid reservation."""
+    approval = importlib.import_module("freecad_mcp_bridge.approval")
+    reservations_module = importlib.import_module(
+        "freecad_mcp_bridge.document_reservations"
+    )
+    plugin = server_mod.FreecadMCPPlugin()
+    reservations = reservations_module.DocumentReservations(1)
+    plugin._document_reservations = reservations
+    plugin._review_broker = approval.LeasedReviewBroker(
+        approval.ReviewCoordinator(1), 1
+    )
+    document = object()
+    for _ in range(33):
+        token = reservations.reserve("Model", document)
+        response = await plugin._review_begin_file(
+            1,
+            {
+                "code": "pass",
+                "path": str(tmp_path / "missing"),
+                "action": "read",
+                "kind": "path",
+                "document_name": "Model",
+                "document_token": token,
+            },
+            "alice",
+        )
+        assert response.get("error")
+    token = reservations.reserve("Model", document)
+    response = await plugin._review_begin_file(
+        2, {"code": "pass", "document_token": token}, "alice"
+    )
+    assert response.get("error")
+    response = await plugin._review_begin_file(
+        3, {"code": "pass", "document_token": []}, "alice"
+    )
+    assert response.get("error")
+    assert reservations.reserve("Model", document)
+    plugin._review_broker.close()
+
+
+@pytest.mark.asyncio
+async def test_macro_review_uses_current_roots_once(
+    server_mod: Any, tmp_path: Path
+) -> None:
+    """A review uses the current directory and keeps its selected target."""
+    approval = importlib.import_module("freecad_mcp_bridge.approval")
+    plugin = server_mod.FreecadMCPPlugin()
+    old, current, system = (tmp_path / name for name in ("old", "current", "system"))
+    for directory in (old, current, system):
+        directory.mkdir()
+    (old / "Demo.FCMacro").write_text("old")
+    (current / "Demo.FCMacro").write_text("current")
+    plugin._current_macro_review_roots = AsyncMock(
+        return_value=(str(current), str(system))
+    )
+    coordinator = approval.ReviewCoordinator(2)
+    plugin._review_broker = approval.LeasedReviewBroker(coordinator, 2)
+    response = await plugin._review_begin_file(
+        1, {"code": "pass", "path": "Demo", "action": "read", "kind": "macro"}, "alice"
+    )
+    assert response.get("result")
+    request = coordinator.next_review()
+    assert request.payload.file_snapshot.resolved_path == str(
+        (current / "Demo.FCMacro").resolve()
+    )
+    plugin._current_macro_review_roots.return_value = (str(old), str(system))
+    assert request.payload.file_snapshot.resolved_path == str(
+        (current / "Demo.FCMacro").resolve()
+    )
+    plugin._current_macro_review_roots.assert_awaited_once()
+    request.cancel()
+    plugin._review_broker.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_review", [False, True])
+async def test_queued_review_owns_capture_after_capture_session_closes(
+    server_mod: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    cancel_review: bool,
+) -> None:
+    """A queued review keeps its capture until its own claim or cancellation."""
+    review_dialog = importlib.import_module("freecad_mcp_bridge.review_dialog")
+    monkeypatch.setattr(review_dialog, "create_close_relay", lambda _: MagicMock())
+    monkeypatch.setattr(server_mod, "_review_gui_thread_ready", lambda: True)
+    plugin = server_mod.FreecadMCPPlugin()
+    plugin._running = True
+    plugin._timer = MagicMock()
+    plugin._enable_experimental_review()
+    reservations = plugin._document_reservations
+    document = object()
+    capture = reservations.begin_capture("capture-session")
+    token = reservations.reserve("Model", document, capture)
+    path = tmp_path / "model.step"
+    path.write_text("data")
+    params = {
+        "code": "pass",
+        "path": str(path),
+        "action": "read",
+        "kind": "path",
+        "document_name": "Model",
+        "document_token": token,
+    }
+    response = await plugin._review_begin_file(1, params, "review-session")
+    assert response.get("result")
+    plugin._release_session_reservations({"capture-session"})
+    plugin._release_review_document(token)
+    duplicate = await plugin._review_begin_file(2, params, "other-review-session")
+    assert duplicate.get("error")
+    if cancel_review:
+        plugin._review_broker.cancel_owner("review-session")
+        with pytest.raises(ValueError, match="unavailable"):
+            reservations.take(token, "Model", lambda _: document)
+    else:
+        assert reservations.take(token, "Model", lambda _: document)()
+    plugin._shutdown_review()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_capture_releases_late_session_reservation(
+    server_mod: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A capture queued before disconnect is reclaimed after it runs."""
+    from freecad_mcp.bridge.socket import SocketBridge
+
+    auth = importlib.import_module("freecad_mcp_bridge.authentication")
+    review_dialog = importlib.import_module("freecad_mcp_bridge.review_dialog")
+    monkeypatch.setattr(review_dialog, "create_close_relay", lambda _: MagicMock())
+    monkeypatch.setattr(server_mod, "_review_gui_thread_ready", lambda: True)
+    monkeypatch.setattr(server_mod, "FREECAD_AVAILABLE", True)
+    document = SimpleNamespace(Name="Model", FileName=str(tmp_path / "model.FCStd"))
+    monkeypatch.setattr(
+        server_mod, "FreeCAD", SimpleNamespace(ActiveDocument=document), raising=False
+    )
+    secret = b"a" * 32
+    plugin = server_mod.FreecadMCPPlugin(
+        host="127.0.0.1",
+        port=0,
+        authenticator=auth.BridgeAuthenticator(
+            auth.create_hmac_verifier(lambda _: secret)
+        ),
+    )
+    plugin._running = True
+    plugin._timer = MagicMock()
+    plugin._enable_experimental_review()
+    reservations = plugin._document_reservations
+    reserve = MagicMock(wraps=reservations.reserve)
+    monkeypatch.setattr(reservations, "reserve", reserve)
+    await plugin._start_socket_server()
+    port = plugin._socket_server.sockets[0].getsockname()[1]
+    bridge = SocketBridge(
+        host="127.0.0.1",
+        port=port,
+        client_id="alice",
+        signer=lambda message: hmac.digest(secret, message, "sha256"),
+    )
+    task = asyncio.create_task(bridge.capture_review_document(None))
+    try:
+        async with asyncio.timeout(5):
+            while plugin._request_queue.empty():  # noqa: ASYNC110
+                await asyncio.sleep(0.005)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        plugin._process_queue()
+        reserve.assert_called_once()
+        async with asyncio.timeout(5):
+            while plugin._socket_client_count:  # noqa: ASYNC110
+                await asyncio.sleep(0.005)
+        assert not reservations._entries
+    finally:
+        await bridge.disconnect()
+        plugin._shutdown_review()
+        plugin._running = False
+        plugin._socket_server.close()
+        await plugin._socket_server.wait_closed()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reserved_before_cancel", [True, False])
+async def test_cancelled_capture_handler_reclaims_worker_reservation(
+    server_mod: Any, monkeypatch: pytest.MonkeyPatch, reserved_before_cancel: bool
+) -> None:
+    """Handler cancellation cannot leave an executor's later reservation behind."""
+    reservations_module = importlib.import_module(
+        "freecad_mcp_bridge.document_reservations"
+    )
+    plugin = server_mod.FreecadMCPPlugin()
+    reservations = reservations_module.DocumentReservations(1)
+    plugin._document_reservations = reservations
+    started, resume, finished = threading.Event(), threading.Event(), threading.Event()
+    rejected: list[RuntimeError] = []
+
+    def capture(_code: str, _timeout_ms: int) -> dict[str, Any]:
+        token = next(iter(reservations._captures))
+        if reserved_before_cancel:
+            reservations.reserve("Model", object(), token)
+        started.set()
+        assert resume.wait(5)
+        try:
+            if not reserved_before_cancel:
+                reservations.reserve("Model", object(), token)
+        except RuntimeError as error:
+            rejected.append(error)
+        finally:
+            finished.set()
+        return {"success": True}
+
+    monkeypatch.setattr(plugin, "_execute_via_queue", capture)
+    task = asyncio.create_task(
+        plugin._process_jsonrpc_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "capture_review_document",
+                "params": {},
+            },
+            "owner",
+        )
+    )
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        resume.set()
+        assert await asyncio.to_thread(finished.wait, 5)
+        assert bool(rejected) is not reserved_before_cancel
+        assert not reservations._entries
+    finally:
+        resume.set()
+
+
+@pytest.mark.asyncio
+async def test_timed_out_capture_does_not_discard_other_captures(
+    server_mod: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A timed-out capture invalidates its own attempt before a late reserve."""
+    reservations_module = importlib.import_module(
+        "freecad_mcp_bridge.document_reservations"
+    )
+    plugin = server_mod.FreecadMCPPlugin()
+    reservations = reservations_module.DocumentReservations(2)
+    plugin._document_reservations = reservations
+    document = object()
+    existing = reservations.begin_capture("owner")
+    reservations.reserve("Model", document, existing)
+    failed_attempts: list[str] = []
+
+    def timeout(_code: str, _timeout_ms: int) -> dict[str, Any]:
+        failed_attempts.append(next(iter(reservations._captures)))
+        return {"success": False}
+
+    monkeypatch.setattr(plugin, "_execute_via_queue", timeout)
+    request = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "capture_review_document",
+        "params": {},
+    }
+    response = await plugin._process_jsonrpc_request(request, "owner")
+    assert response["result"]["success"] is False
+    with pytest.raises(RuntimeError, match="cancelled"):
+        reservations.reserve("Other", object(), failed_attempts[0])
+    assert reservations.take(existing, "Model", lambda _: document)()
+
+
+@pytest.mark.asyncio
+async def test_macro_roots_capture_uses_registered_gui_helper(
+    server_mod: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The actual execution globals capture live roots and reject non-GUI use."""
+    plugin = server_mod.FreecadMCPPlugin()
+    freecad = SimpleNamespace(
+        getUserMacroDir=MagicMock(return_value=str(tmp_path / "first")),
+        getResourceDir=MagicMock(return_value=str(tmp_path / "resources")),
+    )
+    monkeypatch.setattr(server_mod, "FreeCAD", freecad, raising=False)
+    monkeypatch.setattr(server_mod, "FreeCADGui", object(), raising=False)
+    monkeypatch.setattr(server_mod, "FREECAD_AVAILABLE", True)
+    monkeypatch.setattr(server_mod, "_review_gui_thread_ready", lambda: True)
+    plugin._execute_via_queue = plugin._execute_code_sync
+    assert await plugin._current_macro_review_roots() == (
+        str(tmp_path / "first"),
+        str(tmp_path / "resources" / "Macro"),
+    )
+    freecad.getUserMacroDir.return_value = str(tmp_path / "second")
+    assert (await plugin._current_macro_review_roots())[0] == str(tmp_path / "second")
+    monkeypatch.setattr(server_mod, "_review_gui_thread_ready", lambda: False)
+    with pytest.raises(ValueError, match="Macro directories unavailable"):
+        await plugin._current_macro_review_roots()
+
+
+@pytest.mark.asyncio
+async def test_macro_roots_captured_through_gui_queue(server_mod: Any) -> None:
+    """A failed queue capture fails closed and never uses stale roots."""
+    plugin = server_mod.FreecadMCPPlugin()
+    plugin._execute_via_queue = MagicMock(
+        return_value={"success": True, "result": ["/user", "/system"]}
+    )
+    assert await plugin._current_macro_review_roots() == ("/user", "/system")
+    plugin._execute_via_queue.assert_called_once_with(
+        "_result_ = _robust_mcp_macro_review_roots()"
+    )
+    plugin._execute_via_queue.return_value = {"success": False}
+    with pytest.raises(ValueError):
+        await plugin._current_macro_review_roots()
+
+
+@pytest.mark.asyncio
 async def test_macro_file_review_resolves_local_search_order_and_rejects_paths(
     server_mod: Any, tmp_path: Path
 ) -> None:
@@ -1738,7 +2115,9 @@ async def test_macro_file_review_resolves_local_search_order_and_rejects_paths(
     user.mkdir()
     system.mkdir()
     (system / "Demo.FCMacro").write_text("system")
-    plugin._macro_review_roots = (str(user), str(system))
+    plugin._current_macro_review_roots = AsyncMock(
+        return_value=(str(user), str(system))
+    )
     coordinator = approval.ReviewCoordinator(2)
     plugin._review_broker = approval.LeasedReviewBroker(coordinator, 2)
     params = {"code": "pass", "path": "Demo", "action": "read", "kind": "macro"}
@@ -1773,7 +2152,9 @@ async def test_macro_file_review_rejects_new_higher_priority_target(
     user.mkdir()
     system.mkdir()
     (system / "Demo.FCMacro").write_text("system")
-    plugin._macro_review_roots = (str(user), str(system))
+    plugin._current_macro_review_roots = AsyncMock(
+        return_value=(str(user), str(system))
+    )
     coordinator = approval.ReviewCoordinator(2)
     broker = approval.LeasedReviewBroker(coordinator, 2)
     plugin._review_broker = broker
@@ -1800,6 +2181,139 @@ async def test_macro_file_review_rejects_new_higher_priority_target(
                 )
             },
         )
+    broker.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["write", "delete"])
+async def test_macro_file_review_rejects_external_symlink(
+    server_mod: Any, tmp_path: Path, action: str
+) -> None:
+    """A macro mutation cannot follow a symlink outside the user macro root."""
+    approval = importlib.import_module("freecad_mcp_bridge.approval")
+    user = tmp_path / "user"
+    user.mkdir()
+    external = tmp_path / "external.FCMacro"
+    external.write_text("preserve")
+    try:
+        (user / "Demo.FCMacro").symlink_to(external)
+    except OSError:
+        pytest.skip("Symlink creation is unavailable")
+    plugin = server_mod.FreecadMCPPlugin()
+    plugin._current_macro_review_roots = AsyncMock(return_value=(str(user),))
+    plugin._review_broker = approval.LeasedReviewBroker(
+        approval.ReviewCoordinator(2), 2
+    )
+    response = await plugin._review_begin_file(
+        1, {"code": "pass", "path": "Demo", "action": action, "kind": "macro"}, "alice"
+    )
+    assert response["error"]["message"] == "File review unavailable or invalid"
+    assert external.read_text() == "preserve"
+    plugin._review_broker.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["write", "delete"])
+async def test_macro_file_review_binds_mutation_path(
+    server_mod: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, action: str
+) -> None:
+    """Macro writes and deletes receive the destination that was reviewed."""
+    approval = importlib.import_module("freecad_mcp_bridge.approval")
+    plugin = server_mod.FreecadMCPPlugin()
+    plugin._running = True
+    monkeypatch.setattr(server_mod, "_review_gui_thread_ready", lambda: True)
+    plugin._execute_code_sync = MagicMock(return_value={"success": True})
+    if action == "delete":
+        (tmp_path / "Demo.FCMacro").write_text("original")
+    plugin._current_macro_review_roots = AsyncMock(return_value=(str(tmp_path),))
+    coordinator = approval.ReviewCoordinator(2)
+    broker = approval.LeasedReviewBroker(coordinator, 2)
+    plugin._review_broker = broker
+    response = await plugin._review_begin_file(
+        1, {"code": "pass", "path": "Demo", "action": action, "kind": "macro"}, "alice"
+    )
+    review_id = response["result"]["review_id"]
+    assert coordinator.next_review().decide(approved=True)
+    assert broker.commit("alice", review_id)
+    plugin._process_queue()
+    plugin._execute_code_sync.assert_called_once_with(
+        "pass",
+        initial_globals={
+            "_robust_mcp_reviewed_file_path": str((tmp_path / "Demo.FCMacro").resolve())
+        },
+    )
+    broker.close()
+
+
+@pytest.mark.asyncio
+async def test_reviewed_macro_delete_removes_link_not_target(
+    server_mod: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Reviewing a macro symlink deletes its entry, preserving its target."""
+    approval = importlib.import_module("freecad_mcp_bridge.approval")
+    target = tmp_path / "Original.FCMacro"
+    target.write_text("original")
+    link = tmp_path / "Demo.FCMacro"
+    other_dir = tmp_path / "other"
+    other_dir.mkdir()
+    other_macro = other_dir / "Demo.FCMacro"
+    other_macro.write_text("other")
+    try:
+        link.symlink_to(target)
+    except OSError:
+        pytest.skip("Symlink creation is unavailable")
+    plugin = server_mod.FreecadMCPPlugin()
+    plugin._running = True
+    plugin._current_macro_review_roots = AsyncMock(return_value=(str(tmp_path),))
+    monkeypatch.setattr(server_mod, "_review_gui_thread_ready", lambda: True)
+
+    from freecad_mcp.bridge.base import ExecutionResult
+    from freecad_mcp.tools.macros import register_macro_tools
+
+    registered: dict[str, Any] = {}
+    mcp = MagicMock()
+    mcp.tool = lambda **_kwargs: lambda func: registered.setdefault(func.__name__, func)
+    generated = []
+
+    async def capture(code: str) -> ExecutionResult:
+        generated.append(code)
+        return ExecutionResult(
+            success=True,
+            result={"success": True},
+            stdout="",
+            stderr="",
+            execution_time_ms=1,
+        )
+
+    async def get_bridge() -> Any:
+        return SimpleNamespace(execute_python=capture)
+
+    register_macro_tools(mcp, get_bridge, allow_unsafe_code=False)
+    await registered["delete_macro"]("Demo")
+
+    def execute(code: str, *, initial_globals: dict[str, str]) -> dict[str, Any]:
+        env: dict[str, Any] = dict(initial_globals)
+        env["FreeCAD"] = SimpleNamespace(getUserMacroDir=lambda _create: str(other_dir))
+        exec(code, env)  # noqa: S102 - execute the generated macro deletion
+        return {"success": True, "result": env["_result_"]}
+
+    plugin._execute_code_sync = execute
+    coordinator = approval.ReviewCoordinator(2)
+    broker = approval.LeasedReviewBroker(coordinator, 2)
+    plugin._review_broker = broker
+    response = await plugin._review_begin_file(
+        1,
+        {"code": generated[0], "path": "Demo", "action": "delete", "kind": "macro"},
+        "alice",
+    )
+    review_id = response["result"]["review_id"]
+    assert coordinator.next_review().decide(approved=True)
+    assert broker.commit("alice", review_id)
+    plugin._process_queue()
+    assert broker.result("alice", review_id)["success"]
+    assert not link.is_symlink()
+    assert target.read_text() == "original"
+    assert other_macro.read_text() == "other"
     broker.close()
 
 
@@ -1844,9 +2358,22 @@ async def test_review_preference_bypass_runs_only_on_review_protocol(
             await asyncio.sleep(0.005)
 
     worker = asyncio.create_task(process_queue())
+    requests = []
+    original_send = bridge._send_request_once
+
+    async def record_request(request, *args, **kwargs):
+        response = await original_send(request, *args, **kwargs)
+        requests.append((request["method"], request["params"], response))
+        return response
+
+    monkeypatch.setattr(bridge, "_send_request_once", record_request)
     try:
         result = await bridge.execute_reviewed_python("_result_ = 42")
         assert result.success and result.result == 42
+        begin = next(item for item in requests if item[0] == "review_begin")
+        commit = next(item for item in requests if item[0] == "review_commit")
+        assert commit[1]["review_id"] == begin[2]["review_id"]
+        assert not any(item[0] == "execute" for item in requests)
         plugin._execute_code_sync.assert_called_once_with("_result_ = 42")
     finally:
         worker.cancel()
@@ -1859,10 +2386,10 @@ async def test_review_preference_bypass_runs_only_on_review_protocol(
 
 
 @pytest.mark.asyncio
-async def test_oversized_review_is_rejected_before_dispatch(
+async def test_client_rejects_oversized_review_before_dispatch(
     server_mod: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """An oversized authenticated review never reaches the local broker."""
+    """The client frame limit prevents an oversized review reaching the broker."""
     auth = importlib.import_module("freecad_mcp_bridge.authentication")
     approval = importlib.import_module("freecad_mcp_bridge.approval")
     secret = b"a" * 32
@@ -2066,6 +2593,29 @@ def test_experimental_review_stop_cancels_pending_requests(
     plugin.stop()
 
 
+def test_gui_restart_closes_pending_review_controller(
+    server_mod: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A queued worker-thread shutdown cannot disable review on GUI restart."""
+    plugin = server_mod.FreecadMCPPlugin()
+    monkeypatch.setattr(server_mod, "_review_gui_thread_ready", lambda: True)
+    review_dialog = importlib.import_module("freecad_mcp_bridge.review_dialog")
+    monkeypatch.setattr(
+        review_dialog, "create_close_relay", lambda _controller: MagicMock()
+    )
+    old = MagicMock()
+    old._closed = False
+    plugin._review_controller = old
+    plugin._review_broker = None
+    plugin._running = True
+    plugin._timer = MagicMock()
+    plugin._enable_experimental_review()
+    old.close.assert_called_once_with()
+    assert plugin._review_controller is not old
+    assert plugin._review_broker is not None
+    plugin._shutdown_review()
+
+
 @pytest.mark.asyncio
 async def test_reviewed_macro_executes_captured_bytes(
     server_mod: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -2074,7 +2624,7 @@ async def test_reviewed_macro_executes_captured_bytes(
     approval = importlib.import_module("freecad_mcp_bridge.approval")
     plugin = server_mod.FreecadMCPPlugin()
     plugin._running = True
-    plugin._macro_review_roots = (str(tmp_path),)
+    plugin._current_macro_review_roots = AsyncMock(return_value=(str(tmp_path),))
     monkeypatch.setattr(server_mod, "_review_gui_thread_ready", lambda: True)
     coordinator = approval.ReviewCoordinator(1)
     broker = approval.LeasedReviewBroker(coordinator, 1)
@@ -2102,7 +2652,7 @@ async def test_reviewed_macro_rejects_reserved_argument(
     """An argument cannot replace the execution environment or built-ins."""
     approval = importlib.import_module("freecad_mcp_bridge.approval")
     plugin = server_mod.FreecadMCPPlugin()
-    plugin._macro_review_roots = (str(tmp_path),)
+    plugin._current_macro_review_roots = AsyncMock(return_value=(str(tmp_path),))
     coordinator = approval.ReviewCoordinator(1)
     plugin._review_broker = approval.LeasedReviewBroker(coordinator, 1)
     (tmp_path / "example.FCMacro").write_text("_result_ = 42\n")
@@ -2133,7 +2683,7 @@ async def test_socket_reviewed_macro_uses_authenticated_session(
         host="127.0.0.1", port=0, authenticator=authenticator
     )
     plugin._running = True
-    plugin._macro_review_roots = (str(tmp_path),)
+    plugin._current_macro_review_roots = AsyncMock(return_value=(str(tmp_path),))
     (tmp_path / "example.FCMacro").write_bytes(b"_result_ = value\n")
     monkeypatch.setattr(server_mod, "_review_gui_thread_ready", lambda: True)
     coordinator = approval.ReviewCoordinator(1)
@@ -2184,7 +2734,7 @@ async def test_reviewed_macro_executes_displayed_utf8_text(
     approval = importlib.import_module("freecad_mcp_bridge.approval")
     plugin = server_mod.FreecadMCPPlugin()
     plugin._running = True
-    plugin._macro_review_roots = (str(tmp_path),)
+    plugin._current_macro_review_roots = AsyncMock(return_value=(str(tmp_path),))
     monkeypatch.setattr(server_mod, "_review_gui_thread_ready", lambda: True)
     coordinator = approval.ReviewCoordinator(1)
     broker = approval.LeasedReviewBroker(coordinator, 1)
@@ -2204,3 +2754,224 @@ async def test_reviewed_macro_executes_displayed_utf8_text(
     result = broker.result("alice", review_id)
     assert result["success"] and result["result"] == 42
     broker.close()
+
+
+@pytest.mark.asyncio
+async def test_reviewed_macro_normalizes_and_rejects_colliding_arguments(
+    server_mod: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review and execution use the same Python-normalized argument names."""
+    monkeypatch.setattr(server_mod, "_review_gui_thread_ready", lambda: True)
+    approval = importlib.import_module("freecad_mcp_bridge.approval")
+    plugin = server_mod.FreecadMCPPlugin()
+    plugin._running = True
+    plugin._current_macro_review_roots = AsyncMock(return_value=(str(tmp_path),))
+    coordinator = approval.ReviewCoordinator(2)
+    broker = approval.LeasedReviewBroker(coordinator, 2)
+    plugin._review_broker = broker
+    (tmp_path / "example.FCMacro").write_text("_result_ = K\n")
+    response = await plugin._review_begin_macro(
+        1, {"macro_name": "example", "args": {"\u212a": 42}}, "alice"
+    )
+    request_id = response["result"]["review_id"]
+    request = coordinator.next_review()
+    assert json.loads(request.payload.macro_args_json) == {"K": 42}
+    assert request.decide(approved=True)
+    assert broker.commit("alice", request_id)
+    plugin._process_reviewed_queue()
+    assert broker.result("alice", request_id)["result"] == 42
+    collision = await plugin._review_begin_macro(
+        2, {"macro_name": "example", "args": {"\u212a": 42, "K": 43}}, "alice"
+    )
+    assert "error" in collision
+    assert coordinator.next_review() is None
+    broker.close()
+
+
+@pytest.mark.asyncio
+async def test_reviewed_macro_traceback_uses_captured_source(
+    server_mod: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A replaced macro cannot supply the traceback line for approved code."""
+    monkeypatch.setattr(server_mod, "_review_gui_thread_ready", lambda: True)
+    approval = importlib.import_module("freecad_mcp_bridge.approval")
+    plugin = server_mod.FreecadMCPPlugin()
+    plugin._running = True
+    plugin._current_macro_review_roots = AsyncMock(return_value=(str(tmp_path),))
+    coordinator = approval.ReviewCoordinator(1)
+    broker = approval.LeasedReviewBroker(coordinator, 1)
+    plugin._review_broker = broker
+    macro = tmp_path / "example.FCMacro"
+    macro.write_text('raise ValueError("approved line")\n')
+    response = await plugin._review_begin_macro(
+        1, {"macro_name": "example", "args": {}}, "alice"
+    )
+    request_id = response["result"]["review_id"]
+    assert coordinator.next_review().decide(approved=True)
+    macro.write_text('raise ValueError("replacement line")\n')
+    assert broker.commit("alice", request_id)
+    plugin._process_reviewed_queue()
+    result = broker.result("alice", request_id)
+    assert result["success"] is False
+    assert 'raise ValueError("approved line")' in result["error_traceback"]
+    assert "replacement line" not in result["error_traceback"]
+    broker.close()
+
+
+def test_document_selection_reservation_survives_name_reuse(
+    server_mod: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GUI selection holds the original wrapper until the review claims it."""
+    import importlib
+
+    monkeypatch.setattr(server_mod, "_review_gui_thread_ready", lambda: True)
+    review_dialog = importlib.import_module("freecad_mcp_bridge.review_dialog")
+    monkeypatch.setattr(
+        review_dialog, "create_close_relay", lambda _controller: MagicMock()
+    )
+    original = SimpleNamespace(Name="Model", FileName="/tmp/model.FCStd")
+    current = [original]
+    freecad = MagicMock()
+    freecad.ActiveDocument = original
+    freecad.getDocument.side_effect = lambda name: (
+        current[0] if name == "Model" else None
+    )
+    monkeypatch.setattr(server_mod, "FreeCAD", freecad, raising=False)
+    plugin = server_mod.FreecadMCPPlugin()
+    plugin._running = True
+    plugin._timer = MagicMock()
+    plugin._enable_experimental_review()
+    selected = plugin._capture_review_document(None)
+    assert selected and selected["name"] == "Model"
+    current[0] = SimpleNamespace(Name="Model", FileName="/tmp/model.FCStd")
+    guard = plugin._document_reservations.take(
+        selected["token"], "Model", freecad.getDocument
+    )
+    assert not guard()
+    with pytest.raises(ValueError, match="unavailable"):
+        plugin._document_reservations.take(
+            selected["token"], "Model", freecad.getDocument
+        )
+    plugin._shutdown_review()
+
+
+def test_unsaved_document_selection_does_not_consume_reservations(
+    server_mod: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Repeated invalid saves leave capacity for a corrected save."""
+    import importlib
+
+    monkeypatch.setattr(server_mod, "_review_gui_thread_ready", lambda: True)
+    review_dialog = importlib.import_module("freecad_mcp_bridge.review_dialog")
+    monkeypatch.setattr(review_dialog, "create_close_relay", lambda _: MagicMock())
+    document = SimpleNamespace(Name="Model", FileName="")
+    freecad = MagicMock()
+    freecad.ActiveDocument = document
+    monkeypatch.setattr(server_mod, "FreeCAD", freecad, raising=False)
+    plugin = server_mod.FreecadMCPPlugin()
+    plugin._running = True
+    plugin._timer = MagicMock()
+    plugin._enable_experimental_review()
+    for _ in range(server_mod.MAX_PENDING_REQUESTS + 1):
+        assert plugin._capture_review_document(None, True) == {
+            "name": "Model",
+            "path": "",
+            "token": "",
+        }
+    selected = plugin._capture_review_document(None)
+    assert selected and selected["token"]
+    plugin._shutdown_review()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replace_document", [False, True])
+async def test_reserved_file_review_rejects_document_replaced_before_dialog(
+    server_mod: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    replace_document: bool,
+) -> None:
+    """The original GUI selection, not a later same-named document, is bound."""
+    from freecad_mcp.bridge.file_review import (
+        file_review_document,
+        file_review_document_token,
+    )
+
+    auth = importlib.import_module("freecad_mcp_bridge.authentication")
+    review_dialog = importlib.import_module("freecad_mcp_bridge.review_dialog")
+    monkeypatch.setattr(
+        review_dialog, "create_close_relay", lambda _controller: MagicMock()
+    )
+    monkeypatch.setattr(server_mod, "_review_gui_thread_ready", lambda: True)
+    monkeypatch.setattr(server_mod, "FREECAD_AVAILABLE", True)
+    original = SimpleNamespace(Name="Model", FileName=str(tmp_path / "model.FCStd"))
+    current = [original]
+    freecad = MagicMock()
+    freecad.ActiveDocument = original
+    freecad.getDocument.side_effect = lambda name: (
+        current[0] if name == "Model" else None
+    )
+    monkeypatch.setattr(server_mod, "FreeCAD", freecad, raising=False)
+    secret = b"a" * 32
+    plugin = server_mod.FreecadMCPPlugin(
+        host="127.0.0.1",
+        port=0,
+        authenticator=auth.BridgeAuthenticator(
+            auth.create_hmac_verifier(lambda _: secret)
+        ),
+    )
+    plugin._running = True
+    plugin._timer = MagicMock()
+    plugin._enable_experimental_review()
+    plugin._review_controller._policy.configure("file_operation", require_review=False)
+    original_execute = plugin._execute_code_sync
+    executed = []
+
+    def execute(code, **kwargs):
+        if "_robust_mcp_capture_document" in code:
+            return original_execute(code, **kwargs)
+        executed.append(code)
+        return {"success": True, "result": True}
+
+    monkeypatch.setattr(plugin, "_execute_code_sync", execute)
+    await plugin._start_socket_server()
+    port = plugin._socket_server.sockets[0].getsockname()[1]
+    bridge = SocketBridge(
+        host="127.0.0.1",
+        port=port,
+        client_id="alice",
+        signer=lambda message: hmac.digest(secret, message, "sha256"),
+    )
+
+    async def process_queue():
+        while True:
+            plugin._process_queue()
+            await asyncio.sleep(0.005)
+
+    worker = asyncio.create_task(process_queue())
+    target = tmp_path / "target.FCStd"
+    target.write_text("original")
+    try:
+        selected = await bridge.capture_review_document(None)
+        assert selected and selected["name"] == "Model"
+        if replace_document:
+            current[0] = SimpleNamespace(Name="Model", FileName=str(target))
+        name_token = file_review_document.set(selected["name"])
+        reservation_token = file_review_document_token.set(selected["token"])
+        try:
+            result = await bridge.execute_reviewed_file(
+                "_result_ = 42", str(target), "write", "path"
+            )
+        finally:
+            file_review_document_token.reset(reservation_token)
+            file_review_document.reset(name_token)
+        assert result.success is not replace_document
+        assert executed == ([] if replace_document else ["_result_ = 42"])
+    finally:
+        worker.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await worker
+        plugin._shutdown_review()
+        plugin._running = False
+        plugin._socket_server.close()
+        await plugin._socket_server.wait_closed()

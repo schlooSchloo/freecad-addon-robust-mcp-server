@@ -1,6 +1,8 @@
 """Exercise review decisions in an isolated installed FreeCAD process."""
 
+import asyncio
 import base64
+import contextlib
 import hmac
 import importlib
 import importlib.util
@@ -26,7 +28,7 @@ from freecad_mcp_bridge.qt_compat import load_qt_core_widgets
 from freecad_mcp_bridge.server import FreecadMCPPlugin
 
 QtCore, QtWidgets = load_qt_core_widgets()
-secret = bytes.fromhex(os.environ.get("MCP_REVIEW_PROBE_SECRET", "78" * 32))
+secret = bytes.fromhex(os.environ["MCP_REVIEW_PROBE_SECRET"])
 plugin = None
 errors = []
 finished = threading.Event()
@@ -38,6 +40,17 @@ port_file = os.environ.get("MCP_REVIEW_PROBE_PORT")
 done_file = os.environ.get("MCP_REVIEW_PROBE_DONE")
 manual = os.environ.get("MCP_REVIEW_PROBE_MANUAL") == "1"
 preferences_tested = False
+
+
+def display_path(path):
+    """Match the escaped path format used by the review dialog."""
+    return str(path).replace("\\", "\\\\").replace("\n", "\\n").replace("\t", "\\t")
+
+
+def report_traceback():
+    """Attempt diagnostics without interrupting failure cleanup."""
+    with contextlib.suppress(Exception):
+        traceback.print_exc()
 
 
 def test_preferences():
@@ -90,7 +103,7 @@ def test_preferences():
         import hashlib
 
         example = approval_module.MacroApproval(
-            "/Users/example/FreeCAD/Macro/Example.FCMacro",
+            str(macro_dir / "Example.FCMacro"),
             hashlib.sha256(
                 b'print("Hello from a FreeCAD macro")\n_result_ = 42\n'
             ).hexdigest(),
@@ -141,7 +154,7 @@ def test_preferences():
         table.open_folder()
     finally:
         widget_module.load_qt_modules = original_loader
-    if opened != [str(macro_dir)]:
+    if [Path(item) for item in opened] != [macro_dir]:
         raise RuntimeError(f"Wrong macro folder opened: {opened}")
     table.remove_selected()
     if store.contains(items[2]) or not store.contains(items[1]):
@@ -163,6 +176,8 @@ def worker(port):
             cases.insert(1, (example_code, True))
             cases.append((None, True))
             cases.append(("__file_review_probe__", True))
+            cases.append(("__document_unchanged__", True))
+            cases.append(("__document_replaced__", True))
         for index, (code, decision) in enumerate(cases):
             if preferences_tested and index == 2:
                 plugin._review_controller._policy.clear_session()
@@ -204,9 +219,8 @@ def worker(port):
                         "review_begin_macro",
                         {"macro_name": "HostMacro", "args": {"value": 42}},
                     )["review_id"]
-                    Path(plugin._macro_review_roots[0], "HostMacro.FCMacro").write_text(
-                        "_result_ = 999\n"
-                    )
+                    roots = asyncio.run(plugin._current_macro_review_roots())
+                    Path(roots[0], "HostMacro.FCMacro").write_text("_result_ = 999\n")
                 elif code == "__file_review_probe__":
                     target = Path(os.environ["FREECAD_USER_DATA"]) / "socket-review.txt"
                     target.write_text("42")
@@ -221,6 +235,37 @@ def worker(port):
                             "kind": "path",
                         },
                     )["review_id"]
+                elif code in {"__document_unchanged__", "__document_replaced__"}:
+                    plugin._review_controller._policy.configure(
+                        "file_operation", require_review=True
+                    )
+                    selected = request(
+                        "execute",
+                        {
+                            "code": "FreeCAD.newDocument('ReviewIdentityProbe')\n"
+                            "_result_ = _robust_mcp_capture_document('ReviewIdentityProbe')"
+                        },
+                    )
+                    if not selected.get("success"):
+                        raise RuntimeError(f"Document reservation failed: {selected}")
+                    selected = selected["result"]
+                    target = Path(os.environ["FREECAD_USER_DATA"]) / "identity.txt"
+                    target.write_text("42")
+                    marker = target.with_name("identity-executed.txt")
+                    marker.unlink(missing_ok=True)
+                    request_id = request(
+                        "review_begin_file",
+                        {
+                            "code": "open("
+                            + repr(str(marker))
+                            + ", 'w').write('ran')\n_result_ = 42",
+                            "path": str(target),
+                            "action": "read",
+                            "kind": "path",
+                            "document_name": selected["name"],
+                            "document_token": selected["token"],
+                        },
+                    )["review_id"]
                 else:
                     request_id = request("review_begin", {"code": code})["review_id"]
                 deadline = time.monotonic() + 15
@@ -233,6 +278,22 @@ def worker(port):
                 if state != ("approved" if decision else "denied"):
                     raise RuntimeError(f"Unexpected review state: {state}")
                 if decision:
+                    if code == "__document_replaced__":
+                        replacement = request(
+                            "execute",
+                            {
+                                "code": "FreeCAD.closeDocument('ReviewIdentityProbe')\n"
+                                "doc = FreeCAD.newDocument('ReviewIdentityProbe')\n"
+                                "_result_ = doc.Name"
+                            },
+                        )
+                        if (
+                            not replacement.get("success")
+                            or replacement.get("result") != "ReviewIdentityProbe"
+                        ):
+                            raise RuntimeError(
+                                f"Document replacement failed: {replacement}"
+                            )
                     if (
                         request("review_commit", {"review_id": request_id})["scheduled"]
                         is not True
@@ -245,15 +306,40 @@ def worker(port):
                         ]
                         if result is not None:
                             break
+                        if code == "__document_replaced__":
+                            state = request("review_status", {"review_id": request_id})[
+                                "state"
+                            ]
+                            if state == "denied":
+                                break
                         time.sleep(0.1)
+                    if code == "__document_replaced__":
+                        if state != "denied" or result is not None or marker.exists():
+                            raise RuntimeError(f"Replacement was not denied: {result}")
+                        results.append("document-replaced-denied")
+                        request(
+                            "execute",
+                            {"code": "FreeCAD.closeDocument('ReviewIdentityProbe')"},
+                        )
+                        continue
                     if (
                         result is None
                         or not result["success"]
                         or result["result"] != 42
                     ):
                         raise RuntimeError(f"Unexpected execution result: {result}")
+                    if code == "__document_unchanged__":
+                        if not marker.exists():
+                            raise RuntimeError(
+                                "Approved document operation did not execute"
+                            )
+                        request(
+                            "execute",
+                            {"code": "FreeCAD.closeDocument('ReviewIdentityProbe')"},
+                        )
                 results.append(state)
     except BaseException:
+        report_traceback()
         errors.append(traceback.format_exc())
     finally:
         finished.set()
@@ -268,6 +354,40 @@ def tick():
             if request.request_id not in seen:
                 seen.add(request.request_id)
                 if request.payload.action in {"run_macro", "file_operation"}:
+                    if request.payload.document_name:
+                        details = [
+                            item.toPlainText()
+                            for item in controller._dialog.findChildren(
+                                QtWidgets.QPlainTextEdit
+                            )
+                        ]
+                        if not any(
+                            f"Document: {request.payload.document_name}"
+                            in detail.splitlines()
+                            for detail in details
+                        ):
+                            raise RuntimeError("Document review omitted its target")
+                    if os.environ.get("MCP_REVIEW_PROBE_CAM") == "1":
+                        snapshot = request.payload.file_snapshot
+                        details = [
+                            item.toPlainText()
+                            for item in controller._dialog.findChildren(
+                                QtWidgets.QPlainTextEdit
+                            )
+                            if "Resolved path:" in item.toPlainText()
+                        ]
+                        if (
+                            snapshot is None
+                            or len(details) != 1
+                            or "Requested path: "
+                            + display_path(snapshot.requested_path)
+                            not in details[0].splitlines()
+                            or not snapshot.requested_path.endswith("endmill.fcstd")
+                        ):
+                            raise RuntimeError(
+                                "CAM review dialog omitted the selected tool shape"
+                            )
+                        results.append("cam-reviewed")
                     controller._dialog.accept()
                 elif request.payload.content == example_code.encode() and not (
                     port_file and results
@@ -291,20 +411,26 @@ def tick():
                         results.append("denied")
         if finished.is_set() or (done_file and Path(done_file).exists()):
             timer.stop()
-            plugin.stop()
-            result_path.write_text(
-                json.dumps(
-                    {
-                        "results": results,
-                        "errors": errors,
-                        "seen": len(seen),
-                        "freecad": FreeCAD.Version(),
-                        "qt": QtCore.qVersion(),
-                        "preferences_tested": preferences_tested,
-                    }
+            try:
+                try:
+                    plugin.stop()
+                except Exception:
+                    report_traceback()
+                    errors.append(traceback.format_exc())
+                result_path.write_text(
+                    json.dumps(
+                        {
+                            "results": results,
+                            "errors": errors,
+                            "seen": len(seen),
+                            "freecad": FreeCAD.Version(),
+                            "qt": QtCore.qVersion(),
+                            "preferences_tested": preferences_tested,
+                        }
+                    )
                 )
-            )
-            FreeCADGui.getMainWindow().close()
+            finally:
+                FreeCADGui.getMainWindow().close()
     except BaseException:
         errors.append(traceback.format_exc())
         finished.set()
@@ -458,7 +584,7 @@ def start():
                 item.toPlainText()
                 for item in file_dialog.findChildren(QtWidgets.QPlainTextEdit)
             )
-            if str(reviewed_file) not in details:
+            if display_path(reviewed_file) not in details:
                 raise RuntimeError("File review dialog omitted the target")
             file_dialog.reject()
             QtWidgets.QApplication.processEvents()
@@ -504,17 +630,25 @@ def start():
                 raise RuntimeError("Reviewed macro sibling imports differ from legacy")
         port = plugin._socket_server.sockets[0].getsockname()[1]
         if port_file:
-            Path(port_file).write_text(str(port))
+            port_path = Path(port_file)
+            temporary_port_path = port_path.with_name(port_path.name + ".tmp")
+            temporary_port_path.write_text(str(port))
+            os.replace(temporary_port_path, port_path)
         else:
             threading.Thread(target=worker, args=(port,), daemon=True).start()
         timer = QtCore.QTimer()
         timer.timeout.connect(tick)
         timer.start(50)
     except BaseException:
-        result_path.write_text(json.dumps({"errors": [traceback.format_exc()]}))
-        if plugin:
-            plugin.stop()
-        FreeCADGui.getMainWindow().close()
+        report_traceback()
+        try:
+            result_path.write_text(json.dumps({"errors": [traceback.format_exc()]}))
+        finally:
+            try:
+                if plugin:
+                    plugin.stop()
+            finally:
+                FreeCADGui.getMainWindow().close()
 
 
 QtCore.QTimer.singleShot(1000, start)

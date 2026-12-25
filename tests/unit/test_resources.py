@@ -520,6 +520,10 @@ class TestFreecadResources:
         entries = data["tools"]["view"]["tools"]
         screenshot = next(item for item in entries if item["name"] == "get_screenshot")
         assert "PNG image block" in screenshot["description"]
+        image = next(item for item in entries if item["name"] == "get_screenshot_image")
+        assert set(image["key_params"]) == set(
+            inspect.signature(functions["get_screenshot_image"]).parameters
+        )
         assert set(screenshot["key_params"]) == set(
             inspect.signature(functions["get_screenshot"]).parameters
         )

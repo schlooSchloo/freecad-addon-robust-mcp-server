@@ -13,6 +13,33 @@ class TestSocketBridge:
     """Tests for SocketBridge class."""
 
     @pytest.mark.asyncio
+    async def test_document_capture_passes_execution_deadline_to_bridge(self):
+        """The capture queue uses the same configured deadline as the caller."""
+        bridge = SocketBridge(execution_timeout_ms=45000)
+        with mock.patch.object(
+            bridge,
+            "_send_request",
+            return_value={"success": True, "result": None},
+        ) as request:
+            assert await bridge.capture_review_document(None) is None
+        assert request.await_args is not None
+        assert request.await_args.args[1]["timeout_ms"] == 45000
+
+    @pytest.mark.asyncio
+    async def test_old_workbench_capture_fails_closed_with_upgrade_guidance(self):
+        """An unsupported capture method must not bypass document review."""
+        bridge = SocketBridge()
+        with (
+            mock.patch.object(
+                bridge,
+                "_send_request",
+                side_effect=JsonRpcError(-32601, "Method not found"),
+            ),
+            pytest.raises(RuntimeError, match="update the FreeCAD workbench"),
+        ):
+            await bridge.capture_review_document("Model")
+
+    @pytest.mark.asyncio
     async def test_reviewed_execution_reports_freecad_execution_time(self):
         """A completed result excludes time spent waiting for local approval."""
         bridge = SocketBridge()
@@ -502,6 +529,49 @@ class TestSocketBridgeCommunication:
         assert bridge._connected is False
 
     @pytest.mark.asyncio
+    async def test_failed_capture_keeps_session_for_other_requests(
+        self, mock_streams
+    ) -> None:
+        """A complete capture failure leaves other reservations on the stream."""
+        reader, writer = mock_streams
+        reader.readline.side_effect = self.authenticated_responses({"success": False})
+        bridge = SocketBridge()
+        bridge._reader, bridge._writer, bridge._connected = reader, writer, True
+        with pytest.raises(RuntimeError, match="unable to reserve document"):
+            await bridge.capture_review_document("Model")
+        writer.close.assert_not_called()
+        assert bridge._reader is reader and bridge._writer is writer
+        assert bridge._connected
+
+    @pytest.mark.asyncio
+    async def test_cancelled_request_discards_inflight_connection(
+        self, mock_streams
+    ) -> None:
+        """A late response to a cancelled request cannot satisfy the next call."""
+        reader, writer = mock_streams
+        response_waiting = asyncio.Event()
+
+        async def read() -> bytes:
+            if reader.readline.await_count == 1:
+                return json.dumps({"challenge": "A" * 43}).encode() + b"\n"
+            response_waiting.set()
+            await asyncio.Event().wait()
+            return b""
+
+        reader.readline.side_effect = read
+        bridge = SocketBridge()
+        bridge._reader, bridge._writer, bridge._connected = reader, writer, True
+        task = asyncio.create_task(bridge._send_request("execute", {"code": "pass"}))
+        await asyncio.wait_for(response_waiting.wait(), timeout=2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert writer.write.call_count == 2
+        writer.close.assert_called_once_with()
+        assert bridge._reader is None and bridge._writer is None
+        assert bridge._connected is False and not bridge._lock.locked()
+
+    @pytest.mark.asyncio
     async def test_oversized_response_discards_connection(self, mock_streams) -> None:
         """An oversized response must close the stream and report a clear error."""
         reader, writer = mock_streams
@@ -802,12 +872,10 @@ class TestSocketBridgeDocuments:
 
     @pytest.mark.asyncio
     async def test_get_active_document_when_not_connected(self):
-        """get_active_document should return None when not connected."""
-        bridge = SocketBridge()
-
-        doc = await bridge.get_active_document()
-
-        assert doc is None
+        """A connection failure is distinct from having no active document."""
+        bridge = SocketBridge(auto_reconnect=False)
+        with pytest.raises(RuntimeError, match="Not connected"):
+            await bridge.get_active_document()
 
     @pytest.mark.asyncio
     async def test_is_gui_available_when_not_connected(self):

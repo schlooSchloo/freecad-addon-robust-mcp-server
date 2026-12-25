@@ -11,6 +11,7 @@ from typing import Any
 from mcp.types import ImageContent, TextContent
 
 from freecad_mcp.bridge.base import ViewAngle
+from freecad_mcp.bridge.file_review import file_review_new_document
 from freecad_mcp.tools._registration import file_tool
 from freecad_mcp.tools.view_camera import (
     build_camera_code,
@@ -89,6 +90,29 @@ def register_view_tools(mcp: Any, get_bridge: Callable[[], Awaitable[Any]]) -> N
             fit=fit_view,
         )
         return screenshot_content(result)
+
+    @mcp.tool()
+    async def get_screenshot_image(
+        view_angle: str = "Isometric",
+        width: int = 800,
+        height: int = 600,
+        doc_name: str | None = None,
+    ) -> list[ImageContent | TextContent]:
+        """Same as get_screenshot, under upstream's name. Requires GUI mode.
+
+        Args:
+            view_angle: View angle, as in get_screenshot.
+            width: Image width in pixels.
+            height: Image height in pixels.
+            doc_name: Document to capture. Uses active document if None.
+
+        Returns:
+            The PNG image, then a text block with the capture details.
+
+        Raises:
+            ValueError: As get_screenshot.
+        """
+        return await get_screenshot(view_angle, width, height, doc_name)
 
     @mcp.tool()
     async def set_view_angle(
@@ -620,7 +644,7 @@ _result_ = parts
             return result.result
         return []
 
-    @file_tool(mcp)
+    @file_tool(mcp, get_bridge=get_bridge, allow_new_document=True)
     async def insert_part_from_library(
         part_path: str,
         name: str | None = None,
@@ -653,7 +677,7 @@ _result_ = parts
 import os
 import Part
 
-doc = FreeCAD.ActiveDocument if {doc_name!r} is None else FreeCAD.getDocument({doc_name!r})
+doc = None if {file_review_new_document.get()!r} else (FreeCAD.getDocument({doc_name!r}) if {bool(doc_name)!r} else FreeCAD.ActiveDocument)
 if doc is None:
     doc = FreeCAD.newDocument("Unnamed")
 
@@ -670,13 +694,31 @@ try:
     new_obj = None
     if ext == ".fcstd":
         # Import FreeCAD document
-        src_doc = FreeCAD.openDocument(part_path)
-        for obj in src_doc.Objects:
-            if hasattr(obj, "Shape"):
-                new_obj = doc.addObject("Part::Feature", part_name)
-                new_obj.Shape = obj.Shape.copy()
-                break
-        FreeCAD.closeDocument(src_doc.Name)
+        # An already-open document may contain unsaved changes, rather than
+        # the reviewed file contents. Preserve it and refuse this import.
+        source_path = os.path.normcase(os.path.realpath(part_path))
+        for opened in FreeCAD.listDocuments().values():
+            if opened.FileName and os.path.normcase(os.path.realpath(opened.FileName)) == source_path:
+                raise ValueError("Close the source document before importing its reviewed file")
+        previous_documents = dict(FreeCAD.listDocuments())
+        try:
+            src_doc = FreeCAD.openDocument(part_path)
+        except Exception:
+            # FreeCAD can leave the source registered when restoration fails.
+            # Close only a newly registered document for this source path.
+            for source_name, candidate in FreeCAD.listDocuments().items():
+                if (previous_documents.get(source_name) is not candidate and candidate.FileName
+                        and os.path.normcase(os.path.realpath(candidate.FileName)) == source_path):
+                    FreeCAD.closeDocument(source_name)
+            raise
+        try:
+            for obj in src_doc.Objects:
+                if hasattr(obj, "Shape"):
+                    new_obj = doc.addObject("Part::Feature", part_name)
+                    new_obj.Shape = obj.Shape.copy()
+                    break
+        finally:
+            FreeCAD.closeDocument(src_doc.Name)
     else:
         # Import STEP/IGES
         shape = Part.read(part_path)

@@ -38,13 +38,19 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from freecad_mcp.bridge.base import ExecutionResult
+from freecad_mcp.bridge.base import DocumentInfo, ExecutionResult
 from freecad_mcp.tools import TOOL_MODULES
 from freecad_mcp.tools.custom import CUSTOM_TOOL_MODULES
 from freecad_mcp.tools.custom.loader import _PendingTool, _stage_module
 
 # Arguments for tools that validate a value before building any code.
 ARGUMENT_OVERRIDES: dict[str, dict[str, Any]] = {
+    "add_sketch_arc_ellipse": {
+        "major_radius": 2.0,
+        "minor_radius": 1.0,
+        "start_angle": 0.0,
+        "end_angle": 90.0,
+    },
     "boolean_operation": {"operation": "fuse"},
     # Job-defined output paths can't be reviewed, so the tool refuses them.
     "cam_post_process": {"use_job_output": False},
@@ -171,6 +177,10 @@ def _make_bridge() -> tuple[AsyncMock, list[str]]:
 
     bridge = AsyncMock()
     bridge.execute_python = AsyncMock(side_effect=execute_python)
+    # File tools look up the active document and put its name in their code.
+    bridge.get_active_document = AsyncMock(
+        return_value=DocumentInfo(name=SAMPLE_STRING)
+    )
     return bridge, sent
 
 

@@ -7,9 +7,21 @@ creating, opening, saving, closing, and listing documents.
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from freecad_mcp.bridge.file_review import file_review_target
+from freecad_mcp.bridge.file_review import (
+    file_review_document,
+    file_review_document_token,
+    file_review_target,
+    release_document_reservation,
+)
 from freecad_mcp.bridge.object_health import OBJECT_HEALTH_HELPERS
 from freecad_mcp.tools._registration import file_tool
+
+
+def _document_save_path(path: str) -> str:
+    """Use a canonical suffix that FreeCAD will not change after review."""
+    if path.endswith(".FCStd"):
+        return path
+    return path + ("FCStd" if path.endswith(".") else ".FCStd")
 
 
 def register_document_tools(mcp: Any, get_bridge: Callable[[], Awaitable[Any]]) -> None:
@@ -125,17 +137,20 @@ def register_document_tools(mcp: Any, get_bridge: Callable[[], Awaitable[Any]]) 
             "objects": doc.objects,
         }
 
-    @file_tool(mcp)
-    async def save_document(
+    async def _save_document(  # noqa: PLR0912
         doc_name: str | None = None,
         path: str | None = None,
+        *,
+        close_after: bool = False,
     ) -> dict[str, Any]:
         """Save a FreeCAD document.
 
         Args:
             doc_name: Name of document to save. Uses active document if None.
             path: File path to save to. Uses existing path if None.
-                  Required for new (unsaved) documents.
+                  Required for new (unsaved) documents. A canonical `.FCStd`
+                  suffix is appended when missing, without replacing a suffix.
+            close_after: Close the same document after saving in one dispatch.
 
         Returns:
             Dictionary with save result:
@@ -146,41 +161,118 @@ def register_document_tools(mcp: Any, get_bridge: Callable[[], Awaitable[Any]]) 
             ValueError: If document not found or no path specified for new doc.
         """
         bridge = await get_bridge()
-        if path and doc_name is None:
+        from freecad_mcp.bridge.socket import SocketBridge
+        from freecad_mcp.config import get_config
+
+        reservation = None
+        if (
+            isinstance(bridge, SocketBridge)
+            and not get_config().allow_unreviewed_file_operations
+        ):
             lookup_token = file_review_target.set(None)
             try:
-                active = await bridge.get_active_document()
+                selected = await bridge.capture_review_document(
+                    doc_name, require_saved_path=not bool(path)
+                )
             finally:
                 file_review_target.reset(lookup_token)
-            if active is None:
+            if selected is None:
                 raise ValueError("No active document")
-            doc_name = active.name
-        if path:
-            saved_path = await bridge.save_document(doc_name, path)
+            doc_name = selected["name"]
+            reservation = selected["token"]
+            if not path:
+                path = selected["path"]
+                if not path:
+                    raise ValueError("No saved path for the requested document")
         else:
-            doc = (
-                await bridge.get_active_document()
-                if doc_name is None
-                else next(
-                    (
-                        item
-                        for item in await bridge.get_documents()
-                        if item.name == doc_name
-                    ),
-                    None,
+            if path and doc_name is None:
+                lookup_token = file_review_target.set(None)
+                try:
+                    active = await bridge.get_active_document()
+                finally:
+                    file_review_target.reset(lookup_token)
+                if active is None:
+                    raise ValueError("No active document")
+                doc_name = active.name
+            if not path:
+                doc = (
+                    await bridge.get_active_document()
+                    if doc_name is None
+                    else next(
+                        (
+                            item
+                            for item in await bridge.get_documents()
+                            if item.name == doc_name
+                        ),
+                        None,
+                    )
                 )
-            )
-            if doc is None or not doc.path:
-                raise ValueError("No saved path for the requested document")
-            token = file_review_target.set((doc.path, "write", "path"))
-            try:
-                saved_path = await bridge.save_document(doc.name, doc.path)
-            finally:
-                file_review_target.reset(token)
+                if doc is None or not doc.path:
+                    raise ValueError("No saved path for the requested document")
+                doc_name, path = doc.name, doc.path
+        path = _document_save_path(path)
+        token = file_review_target.set((path, "write", "path"))
+        document_token = file_review_document.set(doc_name)
+        reservation_token = file_review_document_token.set(reservation)
+        try:
+            if close_after:
+                code = f"""
+doc = FreeCAD.getDocument({doc_name!r})
+if doc is None:
+    raise ValueError("Document not found")
+if doc.Partial:
+    # FreeCAD skips saving partial documents without raising an error.
+    raise RuntimeError("Document is partially loaded; open it fully before saving")
+save_path = globals().get("_robust_mcp_reviewed_file_path") or {path!r}
+saved = doc.saveAs(save_path)
+if saved is False:
+    raise RuntimeError("Document save failed")
+if FreeCAD.getDocument(doc.Name) is not doc:
+    raise RuntimeError("Document was replaced during save; leaving it open")
+FreeCAD.closeDocument(doc.Name)
+_result_ = save_path
+"""
+                result = await bridge.execute_python(code)
+                if not result.success:
+                    raise ValueError(
+                        result.error_traceback
+                        or result.stderr
+                        or "Failed to save and close document"
+                    )
+                saved_path = result.result
+            else:
+                saved_path = await bridge.save_document(doc_name, path)
+        finally:
+            file_review_document_token.reset(reservation_token)
+            file_review_document.reset(document_token)
+            file_review_target.reset(token)
+            if reservation:
+                await release_document_reservation(bridge, reservation)
         return {
             "success": True,
             "path": saved_path,
         }
+
+    @file_tool(mcp)
+    async def save_document(
+        doc_name: str | None = None,
+        path: str | None = None,
+    ) -> dict[str, Any]:
+        """Save a FreeCAD document.
+
+        Args:
+            doc_name: Name of document to save. Uses active document if None.
+            path: File path to save to. Uses existing path if None.
+                Required for new (unsaved) documents. A canonical `.FCStd`
+                suffix is appended when missing, without replacing a suffix.
+
+        Returns:
+            Dictionary containing the success status and saved path.
+
+        Raises:
+            ValueError: If the document is not found or a new document has no path.
+        """
+        return await _save_document(doc_name, path)
 
     @mcp.tool()
     async def close_document(
@@ -207,10 +299,10 @@ def register_document_tools(mcp: Any, get_bridge: Callable[[], Awaitable[Any]]) 
                 if active is None:
                     raise ValueError("No active document")
                 doc_name = active.name
-            await save_document(doc_name)
+            await _save_document(doc_name, close_after=True)
             saved = True
-
-        await bridge.close_document(doc_name)
+        else:
+            await bridge.close_document(doc_name)
         return {
             "success": True,
             "saved": saved,

@@ -278,15 +278,24 @@ def test_coordinator_decision_schedules_exact_payload(
 
 
 def test_coordinator_shutdown_wakes_waiter_without_execution(
-    approval_module: ModuleType,
+    approval_module: ModuleType, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A waiting worker exits promptly when the coordinator closes."""
     coordinator = approval_module.ReviewCoordinator(1)
     request = coordinator.submit(
         approval_module.ApprovalPayload("execute_python", b"pass"), 30
     )
+    waiting_started = threading.Event()
+    original_wait = request._decision_event.wait
+
+    def observed_wait(timeout: float | None = None) -> bool:
+        waiting_started.set()
+        return original_wait(timeout)
+
+    monkeypatch.setattr(request._decision_event, "wait", observed_wait)
     with ThreadPoolExecutor(max_workers=1) as executor:
         waiting = executor.submit(coordinator.wait_and_schedule, request)
+        assert waiting_started.wait(2)
         coordinator.close()
         assert not waiting.result(timeout=2)
     assert coordinator.next_execution() is None
@@ -338,8 +347,8 @@ def test_two_stage_commit_binds_identity_and_content(
     assert not broker.cancel("bob", request_id)
     assert broker.commit("alice", request_id)
     assert not broker.commit("alice", request_id)
-    assert coordinator.next_execution() == (request_id, payload)
-    assert coordinator.next_execution() is None
+    assert broker.claim_next() == (request_id, payload)
+    assert broker.claim_next() is None
 
 
 def test_expired_queued_ticket_status_survives_result_lookup(
@@ -402,8 +411,8 @@ def test_two_stage_concurrent_commits_are_single_use(
             executor.map(lambda _: broker.commit("alice", request_id), range(8))
         )
     assert sum(results) == 1
-    assert coordinator.next_execution() == (request_id, payload)
-    assert coordinator.next_execution() is None
+    assert broker.claim_next() == (request_id, payload)
+    assert broker.claim_next() is None
 
 
 def test_cancelled_review_does_not_permanently_fill_review_queue(
@@ -511,3 +520,143 @@ def test_claim_expires_during_saved_approval_validation(
     assert request.approve_if_still_valid(validate)
     assert request.consume() is None
     assert request.state == approval_module.ApprovalState.EXPIRED
+
+
+def test_review_dequeue_waits_for_pruning(approval_module: ModuleType) -> None:
+    """A dequeue cannot overtake an earlier pending ticket during pruning."""
+    coordinator = approval_module.ReviewCoordinator(2)
+    payload = approval_module.ApprovalPayload("execute_python", b"pass")
+    stale = coordinator.submit(payload, 10)
+    earlier = coordinator.submit(payload, 10)
+    assert stale.decide(approved=False)
+    removed = threading.Event()
+    resume = threading.Event()
+    dequeue_started = threading.Event()
+    original_lock = coordinator._lock
+
+    class ObservedLock:
+        def __enter__(self):
+            if threading.current_thread().name.startswith("dequeue-review"):
+                dequeue_started.set()
+            original_lock.acquire()
+            return self
+
+        def __exit__(self, *_args):
+            original_lock.release()
+
+    coordinator._lock = ObservedLock()
+    original = coordinator._reviews.get_nowait
+
+    def paused_get() -> Any:
+        item = original()
+        if item is earlier:
+            removed.set()
+            assert resume.wait(2)
+        return item
+
+    coordinator._reviews.get_nowait = paused_get
+
+    def dequeue() -> Any:
+        threading.current_thread().name = "dequeue-review"
+        return coordinator.next_review()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        submitted = pool.submit(coordinator.submit, payload, 10)
+        assert removed.wait(2)
+        dequeued = pool.submit(dequeue)
+        assert dequeue_started.wait(2)
+        assert not dequeued.done()
+        resume.set()
+        later = submitted.result(timeout=2)
+        assert dequeued.result(timeout=2) is earlier
+        assert coordinator.next_review() is later
+    coordinator.close()
+
+
+def test_denial_survives_other_client_admission(approval_module: ModuleType) -> None:
+    """A later admission cannot erase an unread owner-scoped denial."""
+    coordinator = approval_module.ReviewCoordinator(1)
+    broker = approval_module.LeasedReviewBroker(coordinator, 1)
+    payload = approval_module.ApprovalPayload("execute_python", b"pass")
+    first = broker.begin("alice", payload, 10)
+    assert coordinator.next_review().decide(approved=False)
+    broker.begin("bob", payload, 10)
+    assert broker.status("bob", first) is None
+    assert broker.status("alice", first) is approval_module.ApprovalState.DENIED
+    broker.cancel_owner("alice")
+    assert broker.status("alice", first) is None
+    broker.close()
+
+
+def test_full_denial_history_does_not_consume_active_capacity(
+    approval_module: ModuleType,
+) -> None:
+    """Keep the newest terminal decision and reclaim its active slot."""
+    coordinator = approval_module.ReviewCoordinator(1)
+    broker = approval_module.LeasedReviewBroker(coordinator, 1)
+    payload = approval_module.ApprovalPayload("execute_python", b"pass")
+    first = broker.begin("alice", payload, 10)
+    assert coordinator.next_review().decide(approved=False)
+    second = broker.begin("bob", payload, 10)
+    assert coordinator.next_review().decide(approved=False)
+    broker.begin("carol", payload, 10)
+    assert broker.status("alice", first) is None
+    assert not broker.commit("alice", first)
+    assert broker.status("bob", second) is approval_module.ApprovalState.DENIED
+    assert not broker.commit("bob", second)
+    broker.close()
+
+
+def test_committed_expiry_survives_another_owner_admission(
+    approval_module: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A committed request that expires before claim retains its owner status."""
+    clock = [10.0]
+    monkeypatch.setattr(
+        approval_module, "time", SimpleNamespace(monotonic=lambda: clock[0])
+    )
+    coordinator = approval_module.ReviewCoordinator(1)
+    broker = approval_module.LeasedReviewBroker(coordinator, 1)
+    payload = approval_module.ApprovalPayload("execute_python", b"pass")
+    first = broker.begin("alice", payload, 5)
+    assert coordinator.next_review().decide(approved=True)
+    assert broker.commit("alice", first)
+    clock[0] = 16.0
+    broker.begin("bob", payload, 5)
+    assert broker.status("alice", first) is approval_module.ApprovalState.EXPIRED
+    assert broker.status("bob", first) is None
+    assert broker.claim_next() is None
+    broker.close()
+
+
+@pytest.mark.parametrize("bound", [False, True])
+def test_document_binding_rejects_replaced_document(
+    approval_module: ModuleType, bound: bool
+) -> None:
+    """An approved ticket cannot claim a different same-named document."""
+    current = [object()]
+    original = current[0]
+    payload = approval_module.ApprovalPayload(
+        "file_operation", b"pass", document_name="Model", document_token=str(123)
+    )
+    request = approval_module.ApprovalRequest(payload, 30)
+    if bound:
+        assert request.bind_document(lambda: current[0] is original)
+    assert request.decide(approved=True)
+    current[0] = object()
+    assert request.consume() is None
+    assert request.state is approval_module.ApprovalState.DENIED
+
+
+def test_document_binding_and_local_policy_both_apply(
+    approval_module: ModuleType,
+) -> None:
+    """A document guard cannot override a revoked bypass or vice versa."""
+    payload = approval_module.ApprovalPayload(
+        "file_operation", b"pass", document_name="Model", document_token=str(123)
+    )
+    request = approval_module.ApprovalRequest(payload, 30)
+    assert request.bind_document(lambda: True)
+    assert request.approve_if_still_valid(lambda: False)
+    assert request.consume() is None
+    assert request.state is approval_module.ApprovalState.DENIED
