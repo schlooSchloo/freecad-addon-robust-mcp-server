@@ -73,6 +73,7 @@ class TestCleanupForExit:
                 "PySide2.QtCore": mock_qtcore,
                 "PySide6": MagicMock(),
                 "PySide6.QtCore": mock_qtcore,
+                "shiboken2": mock_shiboken6,
                 "shiboken6": mock_shiboken6,
             },
         ):
@@ -109,10 +110,10 @@ class TestCleanupForExit:
         # Verify that getMainWindow was NOT called
         mock_qt_env["FreeCADGui"].getMainWindow.assert_not_called()
 
-    def test_cleanup_for_exit_does_not_call_set_status_bar(self, mock_qt_env):
-        """_cleanup_for_exit should NOT call _set_status_bar().
+    def test_cleanup_for_exit_does_not_call_update_status_widget(self, mock_qt_env):
+        """_cleanup_for_exit should NOT call _update_status_widget().
 
-        _set_status_bar accesses the main window's status bar, which crashes
+        _update_status_widget accesses the main window's status bar, which crashes
         during Python finalization.
         """
         _clear_bridge_cache()
@@ -124,13 +125,13 @@ class TestCleanupForExit:
         plugin._status_timer = MagicMock()  # type: ignore[assignment]
         plugin._running = True
 
-        # Spy on _set_status_bar
-        plugin._set_status_bar = MagicMock()  # type: ignore[method-assign]
+        # Spy on _update_status_widget
+        plugin._update_status_widget = MagicMock()  # type: ignore[method-assign]
 
         plugin._cleanup_for_exit()
 
-        # Verify _set_status_bar was NOT called
-        plugin._set_status_bar.assert_not_called()
+        # Verify _update_status_widget was NOT called
+        plugin._update_status_widget.assert_not_called()
 
     def test_cleanup_for_exit_stops_timers(self, mock_qt_env):
         """_cleanup_for_exit should stop QTimer objects."""
@@ -210,6 +211,31 @@ class TestCleanupForExit:
         calls = [call[0][0] for call in mock_qt_env["shiboken_delete"].call_args_list]
         assert mock_queue_timer in calls
         assert mock_status_timer in calls
+
+    @pytest.mark.parametrize("binding", ["PySide2", "PySide6"])
+    def test_cleanup_for_exit_deletes_review_relay_once(
+        self, mock_qt_env, monkeypatch, binding
+    ):
+        """A connected review relay is destroyed before interpreter finalization."""
+        _clear_bridge_cache()
+
+        from freecad.RobustMCPBridge.freecad_mcp_bridge import server
+
+        monkeypatch.setattr(server, "get_host_qt_binding", lambda: binding)
+        plugin = server.FreecadMCPPlugin()
+        relay = MagicMock()
+        plugin._review_close_relay = relay
+        shiboken2 = MagicMock()
+        shiboken6 = MagicMock()
+        with patch.dict(sys.modules, {"shiboken2": shiboken2, "shiboken6": shiboken6}):
+            plugin._cleanup_for_exit()
+            plugin._cleanup_for_exit()
+        selected, other = (
+            (shiboken2, shiboken6) if binding == "PySide2" else (shiboken6, shiboken2)
+        )
+        selected.delete.assert_called_once_with(relay)
+        other.delete.assert_not_called()
+        assert plugin._review_close_relay is None
 
     def test_cleanup_for_exit_does_not_use_delete_later(self, mock_qt_env):
         """_cleanup_for_exit should NOT use deleteLater().

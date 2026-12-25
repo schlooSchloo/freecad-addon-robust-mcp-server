@@ -1,12 +1,17 @@
 """Tests for view and GUI tools module."""
 
 import json
+import sys
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ImageContent
 
 from freecad_mcp.bridge.base import ExecutionResult, ScreenshotResult, WorkbenchInfo
+from freecad_mcp.tools._registration import ErrorReportingMCP
 
 
 class TestViewTools:
@@ -43,6 +48,57 @@ class TestViewTools:
 
         register_view_tools(mock_mcp, get_bridge)
         return mock_mcp._registered_tools
+
+    @pytest.fixture
+    def server(self, mock_bridge):
+        """Register the actual tools so tests exercise MCP serialization."""
+        from freecad_mcp.tools.view import register_view_tools
+
+        async def get_bridge():
+            return mock_bridge
+
+        mcp = MCPServer("test")
+        register_view_tools(ErrorReportingMCP(mcp), get_bridge)
+        mock_bridge.get_screenshot.return_value = ScreenshotResult(
+            success=True, data="aW1n", format="png", width=800, height=600
+        )
+        return mcp
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("tool", ["get_screenshot", "get_screenshot_image"])
+    async def test_both_screenshot_tools_return_an_image(
+        self, server, mock_bridge, tool
+    ):
+        """On this fork both names return an image block, then the details."""
+        result = await server.call_tool(tool, {"doc_name": "Model"})
+        image, text = result.content
+        assert image.type == "image" and image.mime_type == "image/png"
+        assert image.data == "aW1n"
+        details = json.loads(text.text)
+        assert details["success"] is True
+        assert (details["width"], details["height"]) == (800, 600)
+        assert "data" not in details
+        assert mock_bridge.get_screenshot.await_args.kwargs["doc_name"] == "Model"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("tool", ["get_screenshot", "get_screenshot_image"])
+    @pytest.mark.parametrize(
+        ("params", "message", "calls"),
+        [
+            ({}, "GUI unavailable", 1),
+            ({"view_angle": "Invalid"}, "Invalid view_angle", 0),
+        ],
+    )
+    async def test_screenshot_failure_is_a_tool_error(
+        self, server, mock_bridge, tool, params, message, calls
+    ):
+        """Invalid views and capture failures reach the client as errors."""
+        mock_bridge.get_screenshot.return_value = ScreenshotResult(
+            success=False, error="GUI unavailable"
+        )
+        with pytest.raises(ToolError, match=message):
+            await server.call_tool(tool, params)
+        assert mock_bridge.get_screenshot.await_count == calls
 
     @pytest.mark.asyncio
     async def test_get_screenshot_success(self, register_tools, mock_bridge):
@@ -469,6 +525,76 @@ class TestViewTools:
 
         assert result["name"] == "Bolt"
         mock_bridge.execute_python.assert_called_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("source_open,copy_fails", [(True, False), (False, True)])
+    async def test_library_source_cleanup_preserves_open_document(
+        self,
+        register_tools,
+        mock_bridge,
+        monkeypatch,
+        tmp_path,
+        source_open,
+        copy_fails,
+    ):
+        """An existing source remains open; an import-owned source closes on error."""
+        path = tmp_path / "part.FCStd"
+        path.write_text("test")
+        await register_tools["insert_part_from_library"](str(path), doc_name="target")
+        code = mock_bridge.execute_python.await_args.args[0]
+        document = MagicMock()
+        shape = MagicMock()
+        if copy_fails:
+            shape.copy.side_effect = RuntimeError("copy failed")
+        source = SimpleNamespace(
+            Name="source", FileName=str(path), Objects=[SimpleNamespace(Shape=shape)]
+        )
+        app = SimpleNamespace(
+            getDocument=lambda _name: document,
+            listDocuments=lambda: {"source": source} if source_open else {},
+            openDocument=MagicMock(return_value=source),
+            closeDocument=MagicMock(),
+        )
+        monkeypatch.setitem(sys.modules, "Part", MagicMock())
+        with pytest.raises((ValueError, RuntimeError)):
+            exec(code, {"FreeCAD": app})  # noqa: S102
+        if source_open:
+            app.openDocument.assert_not_called()
+            app.closeDocument.assert_not_called()
+        else:
+            app.closeDocument.assert_called_once_with("source")
+        document.abortTransaction.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_failed_library_open_closes_only_new_source(
+        self, register_tools, mock_bridge, monkeypatch, tmp_path
+    ):
+        """A failed restore must not leave its partial source or close user work."""
+        path = tmp_path / "part.FCStd"
+        path.write_text("test")
+        await register_tools["insert_part_from_library"](str(path), doc_name="target")
+        code = mock_bridge.execute_python.await_args.args[0]
+        target = MagicMock()
+        existing = SimpleNamespace(Name="existing", FileName=str(tmp_path / "other"))
+        partial = SimpleNamespace(Name="partial", FileName=str(path))
+        unrelated = SimpleNamespace(Name="unrelated", FileName=str(tmp_path / "new"))
+        documents = {"existing": existing}
+
+        def failing_open(_path):
+            documents.update(partial=partial, unrelated=unrelated)
+            raise RuntimeError("restore failed")
+
+        app = SimpleNamespace(
+            getDocument=lambda _name: target,
+            listDocuments=lambda: dict(documents),
+            openDocument=failing_open,
+            closeDocument=MagicMock(),
+        )
+        monkeypatch.setitem(sys.modules, "Part", MagicMock())
+        with pytest.raises(RuntimeError, match="restore failed"):
+            exec(code, {"FreeCAD": app})  # noqa: S102
+        app.closeDocument.assert_called_once_with("partial")
+        target.abortTransaction.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_get_console_log(self, register_tools, mock_bridge):

@@ -2,6 +2,7 @@
 
 import hashlib
 import importlib.util
+import os
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -39,6 +40,29 @@ def test_snapshot_is_unchanged_after_file_replacement(
     assert snapshots.snapshot_macro(str(path)).sha256 != snapshot.sha256
 
 
+@pytest.mark.skipif(not hasattr(os, "O_NOFOLLOW"), reason="O_NOFOLLOW unavailable")
+def test_snapshot_rejects_symlink_swapped_after_resolution(
+    snapshots: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A substituted final-component symlink cannot change the reviewed path."""
+    path = tmp_path / "example.FCMacro"
+    other = tmp_path / "other.FCMacro"
+    path.write_bytes(b"original")
+    other.write_bytes(b"substituted")
+    replacement = tmp_path / "replacement"
+    replacement.symlink_to(other)
+    assert replacement.is_symlink()
+    real_open = os.open
+
+    def swap_and_open(name: str, flags: int) -> int:
+        os.replace(replacement, path)
+        return real_open(name, flags)
+
+    monkeypatch.setattr(snapshots.os, "open", swap_and_open)
+    with pytest.raises(OSError):
+        snapshots.snapshot_macro(str(path))
+
+
 def test_snapshot_rejects_non_regular_and_oversized_files(
     snapshots: ModuleType, tmp_path: Path
 ) -> None:
@@ -72,3 +96,29 @@ def test_resolve_macro_refuses_path_traversal(
     """An agent cannot choose a macro outside the configured locations by name."""
     with pytest.raises(ValueError):
         snapshots.resolve_macro("../example", (str(tmp_path),))
+
+
+def test_snapshot_closes_descriptor_when_fdopen_fails(
+    snapshots: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An fdopen failure does not leak the descriptor returned by os.open."""
+    path = tmp_path / "example.FCMacro"
+    path.write_text("pass")
+    opened = []
+    real_open = os.open
+
+    def capture_open(name: str, flags: int) -> int:
+        fd = real_open(name, flags)
+        opened.append(fd)
+        return fd
+
+    def fail_fdopen(*_args: object, **_kwargs: object) -> None:
+        raise OSError("fdopen failed")
+
+    monkeypatch.setattr(snapshots.os, "open", capture_open)
+    monkeypatch.setattr(snapshots.os, "fdopen", fail_fdopen)
+    with pytest.raises(OSError, match="fdopen failed"):
+        snapshots.snapshot_macro(str(path))
+    assert len(opened) == 1
+    with pytest.raises(OSError):
+        os.fstat(opened[0])

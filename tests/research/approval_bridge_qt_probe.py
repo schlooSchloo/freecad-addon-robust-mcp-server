@@ -8,6 +8,7 @@ import asyncio
 import hmac
 import json
 import os
+import secrets
 import socket
 import sys
 import threading
@@ -15,6 +16,8 @@ import time
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6 import QtCore, QtWidgets
 
@@ -97,7 +100,7 @@ async def exercise_production_http(  # noqa: PLR0912
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         http_port = listener.getsockname()[1]
-    key = "test-only-key-0123456789abcdef0123456789"
+    key = secrets.token_urlsafe(32)
     env = {
         **os.environ,
         "FREECAD_MODE": "socket",
@@ -200,7 +203,7 @@ def main() -> None:
     """Run and clean up the socket listener and Qt event loop."""
     app = QtWidgets.QApplication([])
     app.setQuitOnLastWindowClosed(False)
-    secret = b"x" * 32
+    secret = secrets.token_bytes(32)
     auth = BridgeAuthenticator(
         create_hmac_verifier(lambda client: secret if client == "probe" else None)
     )

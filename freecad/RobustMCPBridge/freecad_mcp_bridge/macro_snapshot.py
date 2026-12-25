@@ -33,12 +33,20 @@ def snapshot_macro(path: str) -> MacroSnapshot:
         ValueError: If the file is not regular or exceeds the review size limit.
     """
     resolved = Path(path).resolve(strict=True)
-    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
     fd = os.open(str(resolved), flags)
-    with os.fdopen(fd, "rb") as stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise ValueError("Macro must be a regular file")
-        content = stream.read(MAX_MACRO_BYTES + 1)
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            content = stream.read(MAX_MACRO_BYTES + 1)
+    finally:
+        os.close(fd)
     if len(content) > MAX_MACRO_BYTES:
         raise ValueError("Macro exceeds the review size limit")
     return MacroSnapshot(str(resolved), content, hashlib.sha256(content).hexdigest())

@@ -310,7 +310,7 @@ class SocketBridge(FreecadBridge):
                 writer.write(frame)
                 await writer.drain()
                 response_data = await self._read_response_line(reader, writer)
-        except TimeoutError:
+        except (TimeoutError, asyncio.CancelledError):
             self._discard_request_streams(writer)
             raise
 
@@ -571,6 +571,50 @@ class SocketBridge(FreecadBridge):
             "review_begin_macro", {"macro_name": macro_name, "args": args or {}}, None
         )
 
+    async def capture_review_document(
+        self, name: str | None, *, require_saved_path: bool = False
+    ) -> dict[str, str] | None:
+        """Select and reserve the exact document on FreeCAD's GUI thread."""
+        timeout_ms = resolve_execution_timeout_ms(None, self._execution_timeout_ms)
+        try:
+            result = await self._send_request(
+                "capture_review_document",
+                {
+                    "name": name,
+                    "require_saved_path": require_saved_path,
+                    "timeout_ms": timeout_ms,
+                },
+                response_timeout=timeout_ms / 1000 + EXECUTION_RESPONSE_GRACE_SECONDS,
+                request_timeout=timeout_ms / 1000,
+            )
+        except JsonRpcError as exc:
+            if exc.code == -32601:
+                raise RuntimeError(
+                    "ReviewUnavailable: update the FreeCAD workbench to a "
+                    "version compatible with this server"
+                ) from exc
+            raise
+        if not isinstance(result, dict) or not result.get("success"):
+            raise RuntimeError("ReviewUnavailable: unable to reserve document")
+        selected = result.get("result")
+        if selected is None:
+            return None
+        if not isinstance(selected, dict) or any(
+            not isinstance(selected.get(key), str) for key in ("name", "path", "token")
+        ):
+            raise RuntimeError("ReviewUnavailable: invalid document reservation")
+        return selected
+
+    async def release_review_document(self, token: str) -> None:
+        """Best-effort release of a document reservation that was not claimed."""
+        from freecad_mcp.bridge.file_review import file_review_target
+
+        target = file_review_target.set(None)
+        try:
+            await self.execute_python(f"_robust_mcp_release_document({token!r})")
+        finally:
+            file_review_target.reset(target)
+
     async def execute_reviewed_file(
         self,
         code: str,
@@ -580,10 +624,21 @@ class SocketBridge(FreecadBridge):
         timeout_ms: int | None = None,
     ) -> ExecutionResult:
         """Review one generated operation and its file target in FreeCAD."""
+        from freecad_mcp.bridge.file_review import (
+            file_review_document,
+            file_review_document_token,
+        )
+
+        params = {"code": code, "path": path, "action": action, "kind": kind}
+        document_name = file_review_document.get()
+        if document_name is not None:
+            document_token = file_review_document_token.get()
+            if document_token is None:
+                raise RuntimeError("ReviewUnavailable: document reservation missing")
+            params["document_name"] = document_name
+            params["document_token"] = document_token
         return await self._execute_reviewed_request(
-            "review_begin_file",
-            {"code": code, "path": path, "action": action, "kind": kind},
-            timeout_ms,
+            "review_begin_file", params, timeout_ms
         )
 
     async def _execute_reviewed_request(  # noqa: PLR0912
@@ -872,7 +927,13 @@ else:
 """
         )
 
-        if result.success and result.result:
+        if not result.success:
+            raise RuntimeError(
+                result.error_traceback
+                or result.stderr
+                or "Active document lookup failed"
+            )
+        if result.result:
             return DocumentInfo(**result.result)
         return None
 
@@ -1219,10 +1280,8 @@ _result_ = True
         create_code = f"""
 import os
 
-macro_path = FreeCAD.getUserMacroDir(True)
-os.makedirs(macro_path, exist_ok=True)
-
-macro_file = os.path.join(macro_path, {name!r} + ".FCMacro")
+macro_file = globals().get("_robust_mcp_reviewed_file_path") or os.path.join(FreeCAD.getUserMacroDir(True), {name!r} + ".FCMacro")
+os.makedirs(os.path.dirname(macro_file), exist_ok=True)
 
 header = ""
 if {description!r}:
