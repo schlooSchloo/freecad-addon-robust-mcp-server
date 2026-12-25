@@ -6,7 +6,8 @@ description: Inspect, measure and change FreeCAD parts through the FreeCAD MCP t
 # FreeCAD MCP modelling
 
 Make the requested change in the intended document, keep the model tree
-tidy, and check the result.
+tidy, and check the result. The tool descriptions say how each tool works;
+this skill covers what to check and what to leave alone.
 
 ## Know the working state
 
@@ -14,18 +15,16 @@ tidy, and check the result.
   differ from labels and file names. Pass `doc_name` to every tool.
 - Note placements, links, visibility and unsaved changes before editing.
 - Establish the goal, which parts may change, which interfaces are protected
-  (ball joints, mating faces), and how the user will judge the result. Look
-  at the model before asking.
+  (joints, mating faces, fastener holes), and how the user will judge the
+  result. Look at the model before asking.
+- If the project has a profile or notes file, read it for fixed sizes,
+  materials and protected interfaces.
 
 ## Read before you change
 
-- Measure with the read-only tools. They work on copies and never add
-  objects:
-  - `get_shape_geometry`: vertices, edges (including B-spline samples),
-    faces, sphere centres and radii, optionally in a sketch's or body's
-    frame (`frame`) and limited to named `elements`.
-  - `get_section_outline`: cross-sections through a plane, with areas.
-  - `find_sphere_centres` for ball joints; `inspect_object` for properties.
+- Measure with the read-only tools (`get_shape_geometry`,
+  `get_section_outline`, `inspect_object`). They work on copies and never
+  add objects.
 - Don't infer a centre or size from a bounding box.
 - Face and edge numbers change when the shape changes: find them again by
   geometry after each edit.
@@ -34,16 +33,15 @@ tidy, and check the result.
 
 - Prefer live (parametric) features; results say `parametric: true/false`.
   State when something is a static copy that won't follow its source.
+- Adjust existing sketches (`move_sketch_point`,
+  `set_sketch_constraint_value`) instead of deleting and redrawing. Check the
+  returned sketch state: degrees of freedom, conflicting or redundant
+  constraints, closed wires.
+- Bring in another body's geometry with `create_subshape_binder` or
+  `project_into_sketch`, not direct links.
 - `edit_object` sets links, expressions (`"=Spreadsheet.Width"`) and
-  placements, and refuses unknown property names. Read back what it stored.
-- Sketches: `add_sketch_polyline` for outlines; `move_sketch_point` and
-  `set_sketch_constraint_value` to adjust instead of deleting and redrawing.
-  Check the returned sketch state: degrees of freedom, conflicting or
-  redundant constraints, closed wires.
-- Geometry from another body: `create_subshape_binder` or
-  `project_into_sketch`, not direct links. Datums on edges and faces:
-  `create_attached_datum`.
-- Spreadsheet text in expressions uses `<<` and `>>`, not quotes.
+  placements. Read back what it stored. Text in expressions uses `<<` and
+  `>>`, not quotes.
 
 ## Check
 
@@ -80,5 +78,5 @@ tidy, and check the result.
 - When saving a revision, check its links afterwards with
   `get_document_dependencies`, especially after saving to a new folder.
 - Report what changed, what you checked and how, what is static versus live,
-  and what remains unverified. Don't claim print results the user hasn't
+  and what remains unverified. Don't claim physical results the user hasn't
   reported.
