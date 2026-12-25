@@ -814,6 +814,12 @@ export_step(
 
 Export objects to STL format (for 3D printing).
 
+`export_stl`, `export_3mf` and `export_obj` accept shapes and mesh objects in
+`object_names`. Shapes are meshed at `mesh_tolerance`; mesh objects are written
+as they are, so a mesh checked with `check_mesh` is the mesh in the file.
+Without `object_names`, all visible shapes are exported and mesh objects are
+listed in `mesh_objects_left_out`.
+
 ```python
 export_stl(
     file_path: str,

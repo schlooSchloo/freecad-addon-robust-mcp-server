@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from freecad_mcp.bridge.base import ExecutionResult
+from freecad_mcp.tools.mesh_export import build_mesh_export_code
 
 
 class TestExportTools:
@@ -184,6 +185,18 @@ class TestExportTools:
 
         assert result["success"] is True
         mock_bridge.execute_python.assert_called_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("fmt", ["stl", "3mf", "obj"])
+    async def test_mesh_formats_share_the_mesh_aware_code(
+        self, register_tools, mock_bridge, fmt
+    ):
+        """Every mesh exporter sends the code that writes meshes as they are."""
+        path = f"/tmp/part.{fmt}"
+        await register_tools[f"export_{fmt}"](path, ["Ball_mesh"], "Doc", 0.05)
+
+        code = mock_bridge.execute_python.await_args.args[0]
+        assert code == build_mesh_export_code(path, ["Ball_mesh"], "Doc", 0.05)
 
     @pytest.mark.asyncio
     async def test_export_iges(self, register_tools, mock_bridge):

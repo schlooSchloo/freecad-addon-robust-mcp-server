@@ -9,6 +9,7 @@ from typing import Any
 
 from freecad_mcp.bridge.file_review import file_review_new_document
 from freecad_mcp.tools._registration import file_tool
+from freecad_mcp.tools.mesh_export import build_mesh_export_code
 
 
 def _build_object_selection_code(object_names: list[str] | None) -> str:
@@ -116,49 +117,29 @@ _result_ = {{
 
         Args:
             file_path: Path for the output .stl file.
-            object_names: List of object names to export. Exports all visible if None.
+            object_names: Names of objects to export: shapes, mesh objects or
+                both. If None, exports all visible shapes, not mesh objects.
             doc_name: Document to export from. Uses active document if None.
-            mesh_tolerance: Mesh approximation tolerance. Lower = finer mesh.
+            mesh_tolerance: Mesh approximation tolerance for shapes, in mm.
+                Lower = finer mesh. Mesh objects are written as they are.
 
         Returns:
             Dictionary with export result:
                 - success: Whether export was successful
                 - path: Path to exported file
                 - object_count: Number of objects exported
+                - mesh_object_count: How many of those were mesh objects
+                - facet_count: Triangles written
+                - mesh_objects_left_out: Mesh objects not exported because
+                  object_names was None (only if there are any)
+
+        Raises:
+            ValueError: If a named object is missing or has no geometry, or
+                there is nothing to export. No file is written.
         """
         bridge = await get_bridge()
 
-        code = f"""
-import Mesh
-import MeshPart
-import Part
-
-doc = FreeCAD.ActiveDocument if {doc_name!r} is None else FreeCAD.getDocument({doc_name!r})
-if doc is None:
-    raise ValueError("No document found")
-{_build_object_selection_code(object_names)}
-# Create mesh from shapes using MeshPart (more reliable than manual tessellation)
-meshes = []
-for obj in objects:
-    mesh = MeshPart.meshFromShape(obj.Shape, LinearDeflection={mesh_tolerance})
-    meshes.append(mesh)
-
-# Combine meshes
-if len(meshes) == 1:
-    final_mesh = meshes[0]
-else:
-    final_mesh = Mesh.Mesh()
-    for m in meshes:
-        final_mesh.addMesh(m)
-
-final_mesh.write({file_path!r})
-
-_result_ = {{
-    "success": True,
-    "path": {file_path!r},
-    "object_count": len(objects),
-}}
-"""
+        code = build_mesh_export_code(file_path, object_names, doc_name, mesh_tolerance)
         result = await bridge.execute_python(code)
         if result.success:
             return result.result
@@ -179,50 +160,29 @@ _result_ = {{
 
         Args:
             file_path: Path for the output .3mf file.
-            object_names: List of object names to export. Exports all visible if None.
+            object_names: Names of objects to export: shapes, mesh objects or
+                both. If None, exports all visible shapes, not mesh objects.
             doc_name: Document to export from. Uses active document if None.
-            mesh_tolerance: Mesh approximation tolerance. Lower = finer mesh.
+            mesh_tolerance: Mesh approximation tolerance for shapes, in mm.
+                Lower = finer mesh. Mesh objects are written as they are.
 
         Returns:
             Dictionary with export result:
                 - success: Whether export was successful
                 - path: Path to exported file
                 - object_count: Number of objects exported
+                - mesh_object_count: How many of those were mesh objects
+                - facet_count: Triangles written
+                - mesh_objects_left_out: Mesh objects not exported because
+                  object_names was None (only if there are any)
+
+        Raises:
+            ValueError: If a named object is missing or has no geometry, or
+                there is nothing to export. No file is written.
         """
         bridge = await get_bridge()
 
-        code = f"""
-import Mesh
-import MeshPart
-import Part
-
-doc = FreeCAD.ActiveDocument if {doc_name!r} is None else FreeCAD.getDocument({doc_name!r})
-if doc is None:
-    raise ValueError("No document found")
-{_build_object_selection_code(object_names)}
-# Create mesh from shapes using MeshPart (more reliable than manual tessellation)
-meshes = []
-for obj in objects:
-    mesh = MeshPart.meshFromShape(obj.Shape, LinearDeflection={mesh_tolerance})
-    meshes.append(mesh)
-
-# Combine meshes
-if len(meshes) == 1:
-    final_mesh = meshes[0]
-else:
-    final_mesh = Mesh.Mesh()
-    for m in meshes:
-        final_mesh.addMesh(m)
-
-# Export to 3MF format
-final_mesh.write({file_path!r})
-
-_result_ = {{
-    "success": True,
-    "path": {file_path!r},
-    "object_count": len(objects),
-}}
-"""
+        code = build_mesh_export_code(file_path, object_names, doc_name, mesh_tolerance)
         result = await bridge.execute_python(code)
         if result.success:
             return result.result
@@ -242,48 +202,29 @@ _result_ = {{
 
         Args:
             file_path: Path for the output .obj file.
-            object_names: List of object names to export. Exports all visible if None.
+            object_names: Names of objects to export: shapes, mesh objects or
+                both. If None, exports all visible shapes, not mesh objects.
             doc_name: Document to export from. Uses active document if None.
-            mesh_tolerance: Mesh approximation tolerance. Lower = finer mesh.
+            mesh_tolerance: Mesh approximation tolerance for shapes, in mm.
+                Lower = finer mesh. Mesh objects are written as they are.
 
         Returns:
             Dictionary with export result:
                 - success: Whether export was successful
                 - path: Path to exported file
                 - object_count: Number of objects exported
+                - mesh_object_count: How many of those were mesh objects
+                - facet_count: Triangles written
+                - mesh_objects_left_out: Mesh objects not exported because
+                  object_names was None (only if there are any)
+
+        Raises:
+            ValueError: If a named object is missing or has no geometry, or
+                there is nothing to export. No file is written.
         """
         bridge = await get_bridge()
 
-        code = f"""
-import Mesh
-import MeshPart
-
-doc = FreeCAD.ActiveDocument if {doc_name!r} is None else FreeCAD.getDocument({doc_name!r})
-if doc is None:
-    raise ValueError("No document found")
-{_build_object_selection_code(object_names)}
-# Create mesh from shapes using MeshPart (more reliable than manual tessellation)
-meshes = []
-for obj in objects:
-    mesh = MeshPart.meshFromShape(obj.Shape, LinearDeflection={mesh_tolerance})
-    meshes.append(mesh)
-
-# Combine meshes
-if len(meshes) == 1:
-    final_mesh = meshes[0]
-else:
-    final_mesh = Mesh.Mesh()
-    for m in meshes:
-        final_mesh.addMesh(m)
-
-final_mesh.write({file_path!r})
-
-_result_ = {{
-    "success": True,
-    "path": {file_path!r},
-    "object_count": len(objects),
-}}
-"""
+        code = build_mesh_export_code(file_path, object_names, doc_name, mesh_tolerance)
         result = await bridge.execute_python(code)
         if result.success:
             return result.result
